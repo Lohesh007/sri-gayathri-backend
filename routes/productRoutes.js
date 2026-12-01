@@ -5,20 +5,44 @@ const protect = require("../middleware/authMiddleware");
 const isAdmin = require("../middleware/isAdmin");
 
 const allowedProductFields = ["name", "category", "subcategory", "image", "images", "mrp", "price", "stock", "description"];
+const SAFE_DATA_IMAGE_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i;
+const isValidImageUrl = (url) =>
+  typeof url === "string" &&
+  url.trim().length > 0 &&
+  url.length <= 2048 &&
+  (url.startsWith("https://") || SAFE_DATA_IMAGE_REGEX.test(url));
+
+const isValidNumericField = (val, isInteger = false) => {
+  if (val === null || val === undefined || typeof val === "boolean") return false;
+  if (typeof val === "string" && val.trim() === "") return false;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return false;
+  if (isInteger && !Number.isInteger(num)) return false;
+  return true;
+};
+
 const validateProduct = (data, partial = false) => {
   if (!data || typeof data !== "object" || Array.isArray(data)) return "Invalid product data";
   for (const key of Object.keys(data)) if (!allowedProductFields.includes(key)) return `Unsupported field: ${key}`;
   const required = ["name", "category", "subcategory", "image", "mrp", "price", "stock"];
   if (!partial && required.some((key) => data[key] === undefined || data[key] === null || data[key] === "")) return "Required product fields are missing";
   for (const key of ["name", "category", "subcategory", "image", "description"]) {
-    if (data[key] !== undefined && (typeof data[key] !== "string" || data[key].length > (key === "description" ? 5000 : key === "image" ? 2048 : 250))) return `Invalid ${key}`;
+    if (data[key] !== undefined) {
+      if (typeof data[key] !== "string" || data[key].length > (key === "description" ? 5000 : key === "image" ? 2048 : 250)) {
+        return `Invalid ${key}`;
+      }
+      if (key !== "description" && !data[key].trim()) return `Invalid ${key}`;
+    }
   }
-  if (data.image !== undefined && !data.image.startsWith("https://") && !data.image.startsWith("data:image/")) return "Product image must be HTTPS or an image data URL";
-  if (data.images !== undefined && data.images.some((url) => !url.startsWith("https://") && !url.startsWith("data:image/"))) return "Product images must be HTTPS or image data URLs";
+  if (data.image !== undefined && !isValidImageUrl(data.image)) return "Product image must be HTTPS or a safe raster image data URL";
+  if (data.images !== undefined) {
+    if (!Array.isArray(data.images) || data.images.length > 10 || data.images.some((url) => !isValidImageUrl(url))) {
+      return "Product images must be up to 10 valid HTTPS or safe raster image URLs";
+    }
+  }
   for (const key of ["mrp", "price", "stock"]) {
-    if (data[key] !== undefined && (!Number.isFinite(Number(data[key])) || Number(data[key]) < 0 || (key === "stock" && !Number.isInteger(Number(data[key]))))) return `Invalid ${key}`;
+    if (data[key] !== undefined && !isValidNumericField(data[key], key === "stock")) return `Invalid ${key}`;
   }
-  if (data.images !== undefined && (!Array.isArray(data.images) || data.images.length > 10 || data.images.some((url) => typeof url !== "string" || url.length > 2048))) return "Invalid product images";
   if (data.price !== undefined && data.mrp !== undefined && Number(data.price) > Number(data.mrp)) return "Price cannot exceed MRP";
   return null;
 };
@@ -28,7 +52,18 @@ router.post("/add", protect, isAdmin, async (req, res) => {
   try {
     const validationError = validateProduct(req.body);
     if (validationError) return res.status(400).json({ message: validationError });
-    const product = new Product(req.body);
+    const sanitized = {
+      name: req.body.name.trim(),
+      category: req.body.category.trim(),
+      subcategory: req.body.subcategory.trim(),
+      image: req.body.image.trim(),
+      images: Array.isArray(req.body.images) ? req.body.images.map((u) => u.trim()) : [],
+      mrp: Number(req.body.mrp),
+      price: Number(req.body.price),
+      stock: Number(req.body.stock),
+      description: typeof req.body.description === "string" ? req.body.description.trim() : "",
+    };
+    const product = new Product(sanitized);
     await product.save();
     res.status(201).json({ message: "Product added", product });
   } catch (err) {
@@ -40,8 +75,8 @@ router.post("/add", protect, isAdmin, async (req, res) => {
 router.get("/", async (req, res) => {
   try {
     const filter = {};
-    if (req.query.category) filter.category = req.query.category;
-    if (req.query.subcategory) filter.subcategory = req.query.subcategory;
+    if (typeof req.query.category === "string" && req.query.category.trim()) filter.category = req.query.category.trim();
+    if (typeof req.query.subcategory === "string" && req.query.subcategory.trim()) filter.subcategory = req.query.subcategory.trim();
     const products = await Product.find(filter).sort({ createdAt: -1 });
     res.json(products);
   } catch (err) {
@@ -65,7 +100,20 @@ router.put("/:id", protect, isAdmin, async (req, res) => {
   try {
     const validationError = validateProduct(req.body, true);
     if (validationError) return res.status(400).json({ message: validationError });
-    const updated = await Product.findByIdAndUpdate(req.params.id, { $set: req.body }, { new: true, runValidators: true });
+    const existing = await Product.findById(req.params.id);
+    if (!existing) return res.status(404).json({ message: "Product not found" });
+    const nextPrice = req.body.price !== undefined ? Number(req.body.price) : existing.price;
+    const nextMrp = req.body.mrp !== undefined ? Number(req.body.mrp) : existing.mrp;
+    if (nextPrice > nextMrp) return res.status(400).json({ message: "Price cannot exceed MRP" });
+
+    const updates = {};
+    for (const key of Object.keys(req.body)) {
+      if (["mrp", "price", "stock"].includes(key)) updates[key] = Number(req.body[key]);
+      else if (key === "images") updates[key] = req.body[key].map((u) => u.trim());
+      else updates[key] = req.body[key].trim();
+    }
+
+    const updated = await Product.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true, runValidators: true });
     if (!updated) return res.status(404).json({ message: "Product not found" });
     res.json({ message: "Product updated", updated });
   } catch (err) {

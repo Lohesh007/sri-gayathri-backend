@@ -4,15 +4,24 @@ const Cart = require("../models/Cart");
 const Product = require("../models/Product");
 const authenticate = require("../middleware/authMiddleware");
 
-const validQuantity = (q) => Number.isInteger(q) && q >= 1 && q <= 99;
+const parseValidQuantity = (q) => {
+  if (typeof q === "boolean" || q === null) return null;
+  if (typeof q === "string" && !/^\d+$/.test(q.trim())) return null;
+  const num = Number(q);
+  if (!Number.isInteger(num) || num < 1 || num > 99) return null;
+  return num;
+};
 
 // Add to cart
 router.post("/add", authenticate, async (req, res) => {
   const { productId, name, image, quantity } = req.body;
-  const quantityToAdd = quantity === undefined ? 1 : Number(quantity);
-  if (!validQuantity(quantityToAdd)) return res.status(400).json({ message: "Quantity must be between 1 and 99" });
+  const quantityToAdd = quantity === undefined ? 1 : parseValidQuantity(quantity);
+  if (!quantityToAdd) return res.status(400).json({ message: "Quantity must be between 1 and 99" });
+  if (!productId && (typeof name !== "string" || !name.trim())) {
+    return res.status(400).json({ message: "Valid productId or product name is required" });
+  }
   try {
-    const product = productId ? await Product.findById(productId) : await Product.findOne({ name });
+    const product = productId ? await Product.findById(productId) : await Product.findOne({ name: name.trim() });
     if (!product) return res.status(404).json({ message: "Product not found" });
     if (product.stock < quantityToAdd) return res.status(400).json({ message: "Insufficient stock" });
     let cart = await Cart.findOne({ user: req.user._id });
@@ -25,7 +34,7 @@ router.post("/add", authenticate, async (req, res) => {
       existingItem.name = product.name;
       existingItem.image = product.image;
     } else {
-      cart.items.push({ productId: product._id, name: product.name, price: product.price, image: product.image || image, quantity: quantityToAdd });
+      cart.items.push({ productId: product._id, name: product.name, price: product.price, image: product.image || (typeof image === "string" && image.startsWith("https://") ? image : ""), quantity: quantityToAdd });
     }
     await cart.save();
     res.json({ message: "Item added to cart", cart });
@@ -39,15 +48,18 @@ router.get("/", authenticate, async (req, res) => {
   try {
     const cart = await Cart.findOne({ user: req.user._id });
     if (!cart) return res.json({ items: [] });
-    // Refresh cart display values from current product records.
+    // Refresh cart display values from current product records and drop deleted products.
+    const activeItems = [];
     for (const item of cart.items) {
       const product = await Product.findById(item.productId);
       if (product) {
         item.price = product.price;
         item.name = product.name;
         item.image = product.image;
+        activeItems.push(item);
       }
     }
+    cart.items = activeItems;
     await cart.save();
     await cart.populate("items.productId", "stock price");
     res.json(cart);
@@ -59,8 +71,8 @@ router.get("/", authenticate, async (req, res) => {
 // Update quantity
 router.put("/update/:id", authenticate, async (req, res) => {
   try {
-    const quantity = Number(req.body.quantity);
-    if (!validQuantity(quantity)) return res.status(400).json({ message: "Quantity must be between 1 and 99" });
+    const quantity = parseValidQuantity(req.body.quantity);
+    if (!quantity) return res.status(400).json({ message: "Quantity must be between 1 and 99" });
     const cart = await Cart.findOne({ user: req.user._id });
     if (!cart) return res.status(404).json({ message: "Cart not found" });
     const item = cart.items.id(req.params.id);

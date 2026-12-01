@@ -17,17 +17,55 @@ const protect = require("../middleware/authMiddleware");
 const Cart = require("../models/Cart");
 const Order = require("../models/Order");
 const Product = require("../models/Product");
-const { getCustomerOrderReceipt, getAdminNewOrderAlert } = require("../utils/emailTemplates");
+const User = require("../models/User");
+const sendEmail = require("../utils/sendEmail");
+const { getCustomerOrderReceipt, getAdminNewOrderAlert, getAdminReconciliationAlert } = require("../utils/emailTemplates");
 
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
+const ADMIN_EMAILS = [
+  "loheshwaran311@gmail.com",
+  "srigayathri444@gmail.com",
+  "gayathrivijaya01@gmail.com"
+];
+
+let razorpayClientOverride = null;
+const getRazorpayClient = () => {
+  if (razorpayClientOverride) return razorpayClientOverride;
+  if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+    throw new Error("Razorpay credentials are not configured");
+  }
+  return new Razorpay({
+    key_id: process.env.RAZORPAY_KEY_ID,
+    key_secret: process.env.RAZORPAY_KEY_SECRET,
+  });
+};
+
+const notifyReconciliation = async (order, issueType, paymentId, details) => {
+  const html = getAdminReconciliationAlert(
+    order._id.toString(),
+    order.customerName,
+    order.mobile,
+    order.totalAmount,
+    issueType,
+    paymentId,
+    details
+  );
+  for (const email of ADMIN_EMAILS) {
+    try {
+      await sendEmail(email, `URGENT Reconciliation Required #${order._id.toString().slice(-6)} (${issueType})`, html);
+    } catch (err) {
+      console.error("Reconciliation admin email failed:", err.message);
+    }
+  }
+};
 
 // CREATE ORDER
 router.post("/create-order", protect, async (req, res) => {
   try {
-    const { deliveryInstructions } = req.body;
+    const { deliveryInstructions } = req.body || {};
+    if (deliveryInstructions !== undefined && typeof deliveryInstructions !== "string") {
+      return res.status(400).json({ message: "Invalid delivery instructions" });
+    }
+    const cleanInstructions = typeof deliveryInstructions === "string" ? deliveryInstructions.trim().slice(0, 500) : "";
 
     const cart = await Cart.findOne({ user: req.user._id });
     if (!cart || cart.items.length === 0) {
@@ -48,11 +86,12 @@ router.post("/create-order", protect, async (req, res) => {
     if (!Number.isFinite(totalAmount) || totalAmount <= 0) return res.status(400).json({ message: "Invalid order total" });
 
     const options = {
-      amount: totalAmount * 100,
+      amount: Math.round(totalAmount * 100),
       currency: "INR",
       receipt: "receipt_" + Date.now(),
     };
 
+    const razorpay = getRazorpayClient();
     const razorpayOrder = await razorpay.orders.create(options);
 
     // Save a PendingPayment Order in the database
@@ -63,7 +102,7 @@ router.post("/create-order", protect, async (req, res) => {
       customerName: req.user.username,
       mobile: req.user.mobile,
       address: req.user.address,
-      deliveryInstructions: deliveryInstructions || "",
+      deliveryInstructions: cleanInstructions,
       status: "PendingPayment",
       razorpayOrderId: razorpayOrder.id,
     });
@@ -83,20 +122,37 @@ router.post("/verify", protect, async (req, res) => {
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature
-    } = req.body;
+    } = req.body || {};
+
+    if (
+      typeof razorpay_order_id !== "string" || !razorpay_order_id ||
+      typeof razorpay_payment_id !== "string" || !razorpay_payment_id ||
+      typeof razorpay_signature !== "string" || !razorpay_signature
+    ) {
+      return res.status(400).json({ message: "Missing payment details" });
+    }
+
+    if (!process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(500).json({ message: "Payment verification is not configured" });
+    }
 
     const hmac = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET);
     hmac.update(razorpay_order_id + "|" + razorpay_payment_id);
     const generatedSignature = hmac.digest("hex");
 
-    const supplied = Buffer.from(String(razorpay_signature || ""), "utf8");
+    const supplied = Buffer.from(razorpay_signature, "utf8");
     const expected = Buffer.from(generatedSignature, "utf8");
     if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
       return res.status(400).json({ message: "Invalid payment signature" });
     }
-    const pendingOrder = await Order.findOne({ razorpayOrderId: razorpay_order_id, user: req.user._id, status: "PendingPayment" });
-    if (!pendingOrder) return res.status(400).json({ message: "Pending payment order not found" });
-    return res.json({ message: "Payment verified" });
+
+    const order = await Order.findOne({ razorpayOrderId: razorpay_order_id, user: req.user._id });
+    if (!order) return res.status(400).json({ message: "Pending payment order not found" });
+    if (order.status === "PendingPayment") return res.json({ message: "Payment verified" });
+    if (order.razorpayPaymentId === razorpay_payment_id && !["StockIssue", "PaymentMismatch"].includes(order.status)) {
+      return res.json({ message: "Payment verified" });
+    }
+    return res.status(409).json({ message: "Order is already processed or requires support" });
 
   } catch (error) {
     console.error("Payment verify error:", error);
@@ -111,7 +167,7 @@ router.post("/webhook", async (req, res) => {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
 
     // Webhook verification is mandatory and uses the exact raw request bytes.
-    if (!webhookSecret || !signature || !req.rawBody) {
+    if (!webhookSecret || typeof signature !== "string" || !signature || !req.rawBody) {
       return res.status(401).json({ message: "Webhook verification is not configured" });
     }
     const digest = crypto.createHmac("sha256", webhookSecret).update(req.rawBody).digest("hex");
@@ -121,64 +177,83 @@ router.post("/webhook", async (req, res) => {
       return res.status(400).json({ message: "Invalid webhook signature" });
     }
 
-    const event = req.body.event;
-    
+    const event = req.body?.event;
+
     if (event === "order.paid" || event === "payment.captured") {
-      const paymentEntity = req.body.payload.payment.entity;
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      if (!paymentEntity) return res.status(200).send("ignored");
+
       const razorpayOrderId = paymentEntity.order_id;
       const razorpayPaymentId = paymentEntity.id;
+      if (!razorpayOrderId || !razorpayPaymentId) return res.status(200).send("ignored");
 
       const paymentAmount = Number(paymentEntity.amount);
       const paymentCurrency = paymentEntity.currency;
       const order = await Order.findOne({ razorpayOrderId });
-      if (order && order.status === "PendingPayment") {
-        if (paymentAmount !== Math.round(order.totalAmount * 100) || paymentCurrency !== "INR") {
-          console.error("Captured payment amount/currency mismatch for order", order._id.toString());
-          order.status = "PaymentMismatch";
-          order.razorpayPaymentId = razorpayPaymentId;
-          await order.save();
-          return res.status(200).send("payment mismatch recorded");
-        }
-        // Atomically claim fulfillment to avoid webhook retries and concurrent /place calls.
-        const claimedOrder = await Order.findOneAndUpdate(
+      if (!order) return res.status(200).send("order not found");
+      if (order.status !== "PendingPayment") return res.status(200).send("already processed");
+
+      const existingPaymentOrder = await Order.findOne({ razorpayPaymentId });
+      if (existingPaymentOrder) return res.status(200).send("already processed");
+
+      if (paymentAmount !== Math.round(order.totalAmount * 100) || paymentCurrency !== "INR") {
+        console.error("Captured payment amount/currency mismatch for order", order._id.toString());
+        const mismatchOrder = await Order.findOneAndUpdate(
           { _id: order._id, status: "PendingPayment" },
-          { $set: { status: "Pending", razorpayPaymentId: razorpayPaymentId } },
+          { $set: { status: "PaymentMismatch", razorpayPaymentId } },
           { new: true }
         );
-        if (!claimedOrder) return res.status(200).send("already processed");
-        order.status = claimedOrder.status;
-        order.razorpayPaymentId = claimedOrder.razorpayPaymentId;
-
-        // Decrement stock safely. If a stock conflict occurs, roll back prior decrements.
-        const decremented = [];
-        for (const item of order.items) {
-          const stockResult = await Product.updateOne(
-            { _id: item.productId, stock: { $gte: item.quantity } },
-            { $inc: { stock: -item.quantity } }
+        if (mismatchOrder) {
+          await notifyReconciliation(
+            mismatchOrder,
+            "PaymentMismatch",
+            razorpayPaymentId,
+            `Captured ${paymentAmount} ${paymentCurrency}, expected ${Math.round(order.totalAmount * 100)} INR`
           );
-          if (stockResult.modifiedCount !== 1) {
-            for (const prior of decremented) await Product.updateOne({ _id: prior.productId }, { $inc: { stock: prior.quantity } });
-            order.status = "StockIssue";
-            await order.save();
-            console.error("Payment captured but stock conflict for order", order._id.toString());
-            return res.status(200).send("stock conflict recorded");
+        }
+        return res.status(200).send("payment mismatch recorded");
+      }
+
+      // Atomically claim fulfillment to avoid webhook retries and concurrent /place calls.
+      const claimedOrder = await Order.findOneAndUpdate(
+        { _id: order._id, status: "PendingPayment" },
+        { $set: { status: "Pending", razorpayPaymentId } },
+        { new: true }
+      );
+      if (!claimedOrder) return res.status(200).send("already processed");
+
+      // Decrement stock safely. If a stock conflict occurs, roll back prior decrements.
+      const decremented = [];
+      for (const item of claimedOrder.items) {
+        const stockResult = await Product.updateOne(
+          { _id: item.productId, stock: { $gte: item.quantity } },
+          { $inc: { stock: -item.quantity } }
+        );
+        if (stockResult.modifiedCount !== 1) {
+          for (const prior of decremented) {
+            await Product.updateOne({ _id: prior.productId }, { $inc: { stock: prior.quantity } });
           }
-          decremented.push({ productId: item.productId, quantity: item.quantity });
+          claimedOrder.status = "StockIssue";
+          await claimedOrder.save();
+          console.error("Payment captured but stock conflict for order", claimedOrder._id.toString());
+          await notifyReconciliation(
+            claimedOrder,
+            "StockIssue",
+            razorpayPaymentId,
+            `Insufficient stock during webhook fulfillment for ${item.name} (qty ${item.quantity})`
+          );
+          return res.status(200).send("stock conflict recorded");
         }
+        decremented.push({ productId: item.productId, quantity: item.quantity });
+      }
 
-        // Clear user's cart
-        const cart = await Cart.findOne({ user: order.user });
-        if (cart) {
-          cart.items = [];
-          await cart.save();
-        }
+      // Clear user's cart
+      await Cart.updateOne({ user: claimedOrder.user }, { $set: { items: [] } });
 
-        // Send confirmation emails
-        const User = require("../models/User");
-        const user = await User.findById(order.user);
-        const sendEmail = require("../utils/sendEmail");
-
-        const productListTable = order.items
+      // Send confirmation emails (never fail webhook response after fulfillment)
+      try {
+        const user = await User.findById(claimedOrder.user);
+        const productListTable = claimedOrder.items
           .map(
             (item) => `
             <tr style="border-bottom: 1px solid #f0e6ff;">
@@ -194,46 +269,42 @@ router.post("/webhook", async (req, res) => {
           .join("");
 
         const adminEmailHtml = getAdminNewOrderAlert(
-          order._id.toString(),
-          order.customerName,
-          order.mobile,
-          order.address,
+          claimedOrder._id.toString(),
+          claimedOrder.customerName,
+          claimedOrder.mobile,
+          claimedOrder.address,
           productListTable,
-          order.totalAmount,
-          order.deliveryInstructions,
+          claimedOrder.totalAmount,
+          claimedOrder.deliveryInstructions,
           true
         );
 
-        const ADMIN_EMAILS = [
-          "loheshwaran311@gmail.com",
-          "srigayathri444@gmail.com",
-          "gayathrivijaya01@gmail.com"
-        ];
-
         for (const email of ADMIN_EMAILS) {
           try {
-            await sendEmail(email, `New Order Received #${order._id.toString().slice(-6)} (Webhook)`, adminEmailHtml);
+            await sendEmail(email, `New Order Received #${claimedOrder._id.toString().slice(-6)} (Webhook)`, adminEmailHtml);
           } catch (err) {
-            console.error("Webhook admin notification email failed:", err);
+            console.error("Webhook admin notification email failed:", err.message);
           }
         }
 
         if (user && user.email) {
           const customerEmailHtml = getCustomerOrderReceipt(
-            order.customerName,
-            order._id.toString(),
-            order.address,
-            order.mobile,
+            claimedOrder.customerName,
+            claimedOrder._id.toString(),
+            claimedOrder.address,
+            claimedOrder.mobile,
             productListTable,
-            order.totalAmount,
-            order.deliveryInstructions
+            claimedOrder.totalAmount,
+            claimedOrder.deliveryInstructions
           );
           try {
-            await sendEmail(user.email, `Order Confirmation & Receipt #${order._id.toString().slice(-6)}`, customerEmailHtml);
+            await sendEmail(user.email, `Order Confirmation & Receipt #${claimedOrder._id.toString().slice(-6)}`, customerEmailHtml);
           } catch (emailErr) {
-            console.error("Webhook customer confirmation email failed:", emailErr);
+            console.error("Webhook customer confirmation email failed:", emailErr.message);
           }
         }
+      } catch (emailBlockErr) {
+        console.error("Webhook post-order notification error:", emailBlockErr.message);
       }
     }
 
@@ -243,5 +314,9 @@ router.post("/webhook", async (req, res) => {
     res.status(500).send("Webhook handler failed");
   }
 });
+
+router.setRazorpayClient = (client) => {
+  razorpayClientOverride = client;
+};
 
 module.exports = router;

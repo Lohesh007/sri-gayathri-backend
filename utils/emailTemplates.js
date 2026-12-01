@@ -342,7 +342,7 @@ const getAdminShippingUpdateAlert = (orderId, customerName, mobile, address, del
       </tr>
       <tr>
         <td style="font-weight: 600; color: #887799; padding: 4px 0; vertical-align: top;">New Instructions:</td>
-        <td style="padding: 4px 0; color: #d32f2f; font-style: italic;">"${deliveryInstructions || "None"}"</td>
+        <td style="padding: 4px 0; color: #d32f2f; font-style: italic;">"${escapeHtml(deliveryInstructions || "None")}"</td>
       </tr>
     </table>
 
@@ -386,6 +386,47 @@ const getAdminOrderCancelledAlert = (orderId, customerName, totalAmount) => {
   return getBaseTemplate(`Order Cancelled #${orderId.slice(-6)}`, "Customer order cancellation notification", content);
 };
 
+/**
+ * 8. Admin Payment / Stock Reconciliation Alert Template
+ */
+const getAdminReconciliationAlert = (orderId, customerName, mobile, totalAmount, issueType, paymentId, details) => {
+  const content = `
+    <h2 style="color: #c62828;">URGENT: PAYMENT RECONCILIATION REQUIRED (${escapeHtml(issueType)})</h2>
+    <p>A payment was received from Razorpay, but automated fulfillment encountered an issue. Please review and process fulfillment or a manual refund promptly.</p>
+    <div class="divider"></div>
+    <table style="width: 100%; font-size: 15px; margin-bottom: 20px;">
+      <tr>
+        <td style="width: 150px; font-weight: 600; color: #887799; padding: 4px 0;">Order ID:</td>
+        <td style="padding: 4px 0; color: #333; font-weight: bold;">${escapeHtml(orderId)}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 4px 0;">Status:</td>
+        <td style="padding: 4px 0; color: #c62828; font-weight: bold;">${escapeHtml(issueType)}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 4px 0;">Razorpay Payment:</td>
+        <td style="padding: 4px 0; color: #333;">${escapeHtml(paymentId || "N/A")}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 4px 0;">Customer:</td>
+        <td style="padding: 4px 0; color: #333;">${escapeHtml(customerName)} (${escapeHtml(mobile)})</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 4px 0;">Expected Amount:</td>
+        <td style="padding: 4px 0; color: #333; font-weight: bold;">₹${escapeHtml(totalAmount)}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 4px 0; vertical-align: top;">Details:</td>
+        <td style="padding: 4px 0; color: #333;">${escapeHtml(details || "Requires manual verification")}</td>
+      </tr>
+    </table>
+    <div class="btn-container">
+      <a href="https://www.srigayathrireligious.com/admin/orders" class="btn" style="background: #c62828;" target="_blank">Open Admin Orders</a>
+    </div>
+  `;
+  return getBaseTemplate(`Reconciliation Alert #${String(orderId).slice(-6)}`, "Manual payment/stock review required", content);
+};
+
 module.exports = {
   getVerificationEmail,
   getResetPasswordEmail,
@@ -393,5 +434,6 @@ module.exports = {
   getOrderStatusUpdateEmail,
   getAdminNewOrderAlert,
   getAdminShippingUpdateAlert,
-  getAdminOrderCancelledAlert
+  getAdminOrderCancelledAlert,
+  getAdminReconciliationAlert
 };
