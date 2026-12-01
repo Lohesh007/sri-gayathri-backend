@@ -78,6 +78,9 @@ router.post("/place", authenticate, async (req, res) => {
     }
     if (existingOrder.status !== "PendingPayment") {
       if (existingOrder.razorpayPaymentId === razorpay_payment_id) {
+        if (existingOrder.status === "ProcessingPayment") {
+          return res.status(409).json({ message: "Payment is already being processed", orderId: existingOrder._id });
+        }
         if (existingOrder.status === "StockIssue" || existingOrder.status === "PaymentMismatch") {
           return res.status(409).json({
             message: "Payment received, but manual support review is required. Please contact support with your Order ID.",
@@ -103,10 +106,11 @@ router.post("/place", authenticate, async (req, res) => {
       ? cleanInstructions
       : (existingOrder.deliveryInstructions || "");
 
-    // Atomically claim this pending payment BEFORE checking/decrementing stock so a valid payment is never lost.
+    // Atomically claim this pending payment into an intermediate ProcessingPayment state
+    // so valid payments are never lost and orders never falsely reach Pending on DB/stock errors.
     const order = await Order.findOneAndUpdate(
       { _id: existingOrder._id, status: "PendingPayment", user: req.user._id },
-      { $set: { status: "Pending", razorpayPaymentId: razorpay_payment_id, deliveryInstructions: finalInstructions } },
+      { $set: { status: "ProcessingPayment", razorpayPaymentId: razorpay_payment_id, deliveryInstructions: finalInstructions } },
       { new: true }
     );
     if (!order) {
@@ -118,55 +122,79 @@ router.post("/place", authenticate, async (req, res) => {
             orderId: currentOrder._id,
           });
         }
+        if (currentOrder.status === "ProcessingPayment") {
+          return res.status(409).json({ message: "Payment is already being processed", orderId: currentOrder._id });
+        }
         return res.json({ message: "Order placed successfully", order: currentOrder });
       }
       return res.status(409).json({ message: "Payment is already being processed" });
     }
 
-    // Decrement stock from the immutable checkout snapshot with rollback on partial failure.
+    // Decrement stock from the immutable checkout snapshot with rollback on stock conflict or DB error.
     const decremented = [];
-    for (const item of paidItems) {
-      const validQty = Number.isInteger(item.quantity) && item.quantity >= 1;
-      const stockUpdate = validQty
-        ? await Product.updateOne(
-            { _id: item.productId, stock: { $gte: item.quantity } },
-            { $inc: { stock: -item.quantity } }
-          )
-        : { modifiedCount: 0 };
-
-      if (stockUpdate.modifiedCount !== 1) {
-        for (const prior of decremented) {
+    const recordStockOrDbFailure = async (reason) => {
+      for (const prior of decremented) {
+        try {
           await Product.updateOne({ _id: prior.productId }, { $inc: { stock: prior.quantity } });
+        } catch (rbErr) {
+          console.error("Rollback stock error for product", prior.productId, rbErr.message);
         }
-        order.status = "StockIssue";
-        await order.save();
-        console.error("Payment captured but stock conflict for order", order._id.toString());
-
-        const reconHtml = getAdminReconciliationAlert(
-          order._id.toString(),
-          order.customerName,
-          order.mobile,
-          order.totalAmount,
-          "StockIssue",
-          razorpay_payment_id,
-          `Insufficient stock during /orders/place for ${item.name} (qty ${item.quantity})`
-        );
-        (async () => {
-          for (const email of ADMIN_EMAILS) {
-            try {
-              await sendEmail(email, `URGENT Reconciliation Required #${order._id.toString().slice(-6)} (StockIssue)`, reconHtml);
-            } catch (err) {
-              console.error("Reconciliation email failed:", err.message);
-            }
-          }
-        })();
-
-        return res.status(409).json({
-          message: `Payment received, but stock changed for ${item.name}. Our team has been notified for manual fulfillment or refund (Order #${order._id.toString().slice(-6)}).`,
-          orderId: order._id,
-        });
       }
-      decremented.push({ productId: item.productId, quantity: item.quantity });
+      try {
+        await Order.updateOne({ _id: order._id }, { $set: { status: "StockIssue" } });
+      } catch (statusErr) {
+        console.error("Failed to mark StockIssue for paid order", order._id.toString(), statusErr.message);
+      }
+      console.error("Payment captured but fulfillment failed for order", order._id.toString(), reason);
+      const reconHtml = getAdminReconciliationAlert(
+        order._id.toString(),
+        order.customerName,
+        order.mobile,
+        order.totalAmount,
+        "StockIssue",
+        razorpay_payment_id,
+        reason
+      );
+      (async () => {
+        for (const email of ADMIN_EMAILS) {
+          try {
+            await sendEmail(email, `URGENT Reconciliation Required #${order._id.toString().slice(-6)} (StockIssue)`, reconHtml);
+          } catch (err) {
+            console.error("Reconciliation email failed:", err.message);
+          }
+        }
+      })();
+    };
+
+    try {
+      for (const item of paidItems) {
+        const validQty = Number.isInteger(item.quantity) && item.quantity >= 1;
+        const stockUpdate = validQty
+          ? await Product.updateOne(
+              { _id: item.productId, stock: { $gte: item.quantity } },
+              { $inc: { stock: -item.quantity } }
+            )
+          : { modifiedCount: 0 };
+
+        if (stockUpdate.modifiedCount !== 1) {
+          await recordStockOrDbFailure(`Insufficient stock during /orders/place for ${item.name} (qty ${item.quantity})`);
+          return res.status(409).json({
+            message: `Payment received, but stock changed for ${item.name}. Our team has been notified for manual fulfillment or refund (Order #${order._id.toString().slice(-6)}).`,
+            orderId: order._id,
+          });
+        }
+        decremented.push({ productId: item.productId, quantity: item.quantity });
+      }
+
+      // Mark order Pending only after all stock decrements succeed.
+      await Order.updateOne({ _id: order._id }, { $set: { status: "Pending" } });
+      order.status = "Pending";
+    } catch (dbErr) {
+      await recordStockOrDbFailure(`Database failure during order fulfillment: ${dbErr.message}`);
+      return res.status(500).json({
+        message: `Payment received, but an error occurred finalizing your order. Our team has been notified (Order #${order._id.toString().slice(-6)}).`,
+        orderId: order._id,
+      });
     }
 
     // Clear user's cart after successful order & stock decrement
@@ -354,7 +382,7 @@ router.put("/status/:id", authenticate, isAdmin, async (req, res) => {
     if (oldStatus === "Cancelled" || oldStatus === "Delivered") {
       return res.status(400).json({ message: `Cannot change status of a ${oldStatus} order` });
     }
-    if ((oldStatus === "StockIssue" || oldStatus === "PaymentMismatch") && status !== "Cancelled") {
+    if (["StockIssue", "PaymentMismatch", "ProcessingPayment"].includes(oldStatus) && status !== "Cancelled") {
       return res.status(400).json({ message: `Orders in ${oldStatus} state can only be marked Cancelled after manual review/refund` });
     }
     if (oldStatus === status) {

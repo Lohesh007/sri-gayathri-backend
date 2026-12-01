@@ -1,8 +1,14 @@
 const express = require("express");
 const router = express.Router();
+const crypto = require("crypto");
 const Product = require("../models/Product");
 const protect = require("../middleware/authMiddleware");
 const isAdmin = require("../middleware/isAdmin");
+
+const ALLOWED_UPLOAD_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_UPLOAD_SIZE_BYTES = 5 * 1024 * 1024;
+const CLOUDINARY_ALLOWED_FORMATS = "jpg,jpeg,png,webp";
+const CLOUDINARY_FOLDER = "sri-gayathri-products";
 
 const allowedProductFields = ["name", "category", "subcategory", "image", "images", "mrp", "price", "stock", "description"];
 const SAFE_DATA_IMAGE_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i;
@@ -46,6 +52,48 @@ const validateProduct = (data, partial = false) => {
   if (data.price !== undefined && data.mrp !== undefined && Number(data.price) > Number(data.mrp)) return "Price cannot exceed MRP";
   return null;
 };
+
+// Generate signed Cloudinary upload authorization (admin only)
+router.post("/upload-signature", protect, isAdmin, (req, res) => {
+  const { fileType, fileSize } = req.body || {};
+  if (fileType !== undefined && (typeof fileType !== "string" || !ALLOWED_UPLOAD_MIME_TYPES.has(fileType))) {
+    return res.status(400).json({ message: "Only JPG, PNG, and WebP images are allowed" });
+  }
+  if (fileSize !== undefined && (!Number.isFinite(Number(fileSize)) || Number(fileSize) <= 0 || Number(fileSize) > MAX_UPLOAD_SIZE_BYTES)) {
+    return res.status(400).json({ message: "Image size must be greater than 0 and at most 5 MB" });
+  }
+
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME || process.env.CLOUDINARY_CLOUD;
+  const apiKey = process.env.CLOUDINARY_API_KEY || process.env.CLOUDINARY_KEY;
+  const apiSecret = process.env.CLOUDINARY_API_SECRET || process.env.CLOUDINARY_SECRET;
+  if (!cloudName || !apiKey || !apiSecret) {
+    return res.status(503).json({ message: "Image upload service is not configured on the server" });
+  }
+
+  const timestamp = Math.floor(Date.now() / 1000);
+  const paramsToSign = {
+    allowed_formats: CLOUDINARY_ALLOWED_FORMATS,
+    folder: CLOUDINARY_FOLDER,
+    timestamp,
+  };
+  const signaturePayload = Object.keys(paramsToSign)
+    .sort()
+    .map((key) => `${key}=${paramsToSign[key]}`)
+    .join("&");
+  const signature = crypto
+    .createHash("sha1")
+    .update(signaturePayload + apiSecret)
+    .digest("hex");
+
+  return res.json({
+    signature,
+    timestamp,
+    apiKey,
+    cloudName,
+    folder: CLOUDINARY_FOLDER,
+    allowed_formats: CLOUDINARY_ALLOWED_FORMATS,
+  });
+});
 
 // Add product (admin only)
 router.post("/add", protect, isAdmin, async (req, res) => {

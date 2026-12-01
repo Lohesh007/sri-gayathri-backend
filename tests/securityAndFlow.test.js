@@ -16,6 +16,9 @@ process.env.RAZORPAY_WEBHOOK_SECRET = "test_webhook_secret_only";
 process.env.EMAIL_API_SECRET = "test_email_api_secret_only";
 process.env.EMAIL_FUNCTION_URL = "http://localhost:9999/.netlify/functions/send-email";
 process.env.FRONTEND_URL = "https://www.srigayathrireligious.com";
+process.env.CLOUDINARY_CLOUD = "mock_cloud";
+process.env.CLOUDINARY_KEY = "mock_cloudinary_key";
+process.env.CLOUDINARY_SECRET = "mock_cloudinary_secret_only";
 
 const User = require("../models/User");
 const PendingRegistration = require("../models/PendingRegistration");
@@ -535,6 +538,35 @@ describe("Admin Authorization & Product Validation", () => {
     const getRes = await api("GET", "/api/products?category[$ne]=Cross");
     assert.equal(getRes.status, 200);
   });
+
+  test("signed Cloudinary upload authorization enforces admin auth, file validation, and hides secret", async () => {
+    const { token: userToken } = await seedUser({ email: "nonadm@example.com", mobile: "9111122233", isAdmin: false });
+    const { token: adminToken } = await seedUser({ email: "admcloud@example.com", mobile: "9111122234", isAdmin: true });
+
+    // Unauthenticated & non-admin blocked
+    assert.equal((await api("POST", "/api/products/upload-signature", { body: { fileType: "image/jpeg", fileSize: 1024 } })).status, 401);
+    assert.equal((await api("POST", "/api/products/upload-signature", { token: userToken, body: { fileType: "image/jpeg", fileSize: 1024 } })).status, 403);
+
+    // Invalid MIME type & oversized upload blocked
+    assert.equal((await api("POST", "/api/products/upload-signature", { token: adminToken, body: { fileType: "image/svg+xml", fileSize: 1024 } })).status, 400);
+    assert.equal((await api("POST", "/api/products/upload-signature", { token: adminToken, body: { fileType: "image/png", fileSize: 6 * 1024 * 1024 } })).status, 400);
+
+    // Valid admin request receives signed authorization matching SHA-1 Cloudinary formula without exposing secret
+    const sigRes = await api("POST", "/api/products/upload-signature", {
+      token: adminToken,
+      body: { fileType: "image/jpeg", fileSize: 204800 },
+    });
+    assert.equal(sigRes.status, 200);
+    assert.equal(sigRes.json.cloudName, "mock_cloud");
+    assert.equal(sigRes.json.apiKey, "mock_cloudinary_key");
+    assert.equal(sigRes.json.apiSecret, undefined);
+    assert.equal(JSON.stringify(sigRes.json).includes("mock_cloudinary_secret_only"), false);
+    const expectedSig = crypto
+      .createHash("sha1")
+      .update(`allowed_formats=${sigRes.json.allowed_formats}&folder=${sigRes.json.folder}&timestamp=${sigRes.json.timestamp}${process.env.CLOUDINARY_SECRET}`)
+      .digest("hex");
+    assert.equal(sigRes.json.signature, expectedSig);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -870,5 +902,45 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
     delete process.env.JWT_SECRET;
     assert.throws(() => app.validateRequiredEnv(), /JWT_SECRET/);
     process.env.JWT_SECRET = prevJwt;
+  });
+
+  test("database failure mid-stock-decrement rolls back prior items, avoids false Pending state, and alerts admins", async () => {
+    const { token } = await seedUser({ email: "dbfail@example.com", mobile: "9000000070" });
+    const p1 = seedProduct({ name: "DB Fail First", price: 100, mrp: 150, stock: 5 });
+    const p2 = seedProduct({ name: "DB Fail Second", price: 200, mrp: 250, stock: 5 });
+
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 2 } });
+    await api("POST", "/api/cart/add", { token, body: { productId: p2._id, quantity: 1 } });
+    const created = await api("POST", "/api/payment/create-order", { token, body: {} });
+    const rzpOrderId = created.json.orderId;
+    const payId = "pay_dbfail_1";
+
+    const origUpdateOne = Product.updateOne;
+    let callCount = 0;
+    Product.updateOne = async (query, update) => {
+      callCount++;
+      if (callCount === 2) throw new Error("Simulated transient MongoDB write failure");
+      return origUpdateOne(query, update);
+    };
+
+    try {
+      const placeRes = await api("POST", "/api/orders/place", {
+        token,
+        body: {
+          razorpay_order_id: rzpOrderId,
+          razorpay_payment_id: payId,
+          razorpay_signature: signPayment(rzpOrderId, payId),
+        },
+      });
+      assert.equal(placeRes.status, 500);
+      assert.ok(placeRes.json.orderId);
+      assert.equal(stores.products[0].stock, 5); // rolled back!
+      assert.equal(stores.orders[0].status, "StockIssue");
+      assert.equal(stores.orders[0].razorpayPaymentId, payId);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(sentEmails.some((e) => e.subject.includes("StockIssue")));
+    } finally {
+      Product.updateOne = origUpdateOne;
+    }
   });
 });

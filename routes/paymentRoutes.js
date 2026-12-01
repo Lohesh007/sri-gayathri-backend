@@ -214,37 +214,53 @@ router.post("/webhook", async (req, res) => {
         return res.status(200).send("payment mismatch recorded");
       }
 
-      // Atomically claim fulfillment to avoid webhook retries and concurrent /place calls.
+      // Atomically claim fulfillment into ProcessingPayment before stock decrement.
       const claimedOrder = await Order.findOneAndUpdate(
         { _id: order._id, status: "PendingPayment" },
-        { $set: { status: "Pending", razorpayPaymentId } },
+        { $set: { status: "ProcessingPayment", razorpayPaymentId } },
         { new: true }
       );
       if (!claimedOrder) return res.status(200).send("already processed");
 
-      // Decrement stock safely. If a stock conflict occurs, roll back prior decrements.
+      // Decrement stock safely. Roll back prior decrements on stock conflict or DB failure.
       const decremented = [];
-      for (const item of claimedOrder.items) {
-        const stockResult = await Product.updateOne(
-          { _id: item.productId, stock: { $gte: item.quantity } },
-          { $inc: { stock: -item.quantity } }
-        );
-        if (stockResult.modifiedCount !== 1) {
-          for (const prior of decremented) {
+      const handleWebhookFailure = async (reason) => {
+        for (const prior of decremented) {
+          try {
             await Product.updateOne({ _id: prior.productId }, { $inc: { stock: prior.quantity } });
+          } catch (rbErr) {
+            console.error("Webhook rollback stock error:", rbErr.message);
           }
-          claimedOrder.status = "StockIssue";
-          await claimedOrder.save();
-          console.error("Payment captured but stock conflict for order", claimedOrder._id.toString());
-          await notifyReconciliation(
-            claimedOrder,
-            "StockIssue",
-            razorpayPaymentId,
-            `Insufficient stock during webhook fulfillment for ${item.name} (qty ${item.quantity})`
-          );
-          return res.status(200).send("stock conflict recorded");
         }
-        decremented.push({ productId: item.productId, quantity: item.quantity });
+        try {
+          await Order.updateOne({ _id: claimedOrder._id }, { $set: { status: "StockIssue" } });
+        } catch (statusErr) {
+          console.error("Webhook failed to mark StockIssue:", claimedOrder._id.toString(), statusErr.message);
+        }
+        console.error("Payment captured via webhook but fulfillment failed for order", claimedOrder._id.toString(), reason);
+        await notifyReconciliation(claimedOrder, "StockIssue", razorpayPaymentId, reason);
+      };
+
+      try {
+        for (const item of claimedOrder.items) {
+          const validQty = Number.isInteger(item.quantity) && item.quantity >= 1;
+          const stockResult = validQty
+            ? await Product.updateOne(
+                { _id: item.productId, stock: { $gte: item.quantity } },
+                { $inc: { stock: -item.quantity } }
+              )
+            : { modifiedCount: 0 };
+          if (stockResult.modifiedCount !== 1) {
+            await handleWebhookFailure(`Insufficient stock during webhook fulfillment for ${item.name} (qty ${item.quantity})`);
+            return res.status(200).send("stock conflict recorded");
+          }
+          decremented.push({ productId: item.productId, quantity: item.quantity });
+        }
+        await Order.updateOne({ _id: claimedOrder._id }, { $set: { status: "Pending" } });
+        claimedOrder.status = "Pending";
+      } catch (dbErr) {
+        await handleWebhookFailure(`Database error during webhook fulfillment: ${dbErr.message}`);
+        return res.status(200).send("fulfillment error recorded");
       }
 
       // Clear user's cart
