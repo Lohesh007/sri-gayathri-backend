@@ -21,11 +21,7 @@ const User = require("../models/User");
 const sendEmail = require("../utils/sendEmail");
 const { getCustomerOrderReceipt, getAdminNewOrderAlert, getAdminReconciliationAlert } = require("../utils/emailTemplates");
 
-const ADMIN_EMAILS = [
-  "loheshwaran311@gmail.com",
-  "srigayathri444@gmail.com",
-  "gayathrivijaya01@gmail.com"
-];
+const { getAdminEmails } = require("../config/adminEmails");
 
 let razorpayClientOverride = null;
 const getRazorpayClient = () => {
@@ -49,7 +45,7 @@ const notifyReconciliation = async (order, issueType, paymentId, details) => {
     paymentId,
     details
   );
-  for (const email of ADMIN_EMAILS) {
+  for (const email of getAdminEmails()) {
     try {
       await sendEmail(email, `URGENT Reconciliation Required #${order._id.toString().slice(-6)} (${issueType})`, html);
     } catch (err) {
@@ -295,7 +291,7 @@ router.post("/webhook", async (req, res) => {
           true
         );
 
-        for (const email of ADMIN_EMAILS) {
+        for (const email of getAdminEmails()) {
           try {
             await sendEmail(email, `New Order Received #${claimedOrder._id.toString().slice(-6)} (Webhook)`, adminEmailHtml);
           } catch (err) {

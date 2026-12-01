@@ -8,7 +8,13 @@ const isAdmin = require("../middleware/isAdmin");
 const ALLOWED_UPLOAD_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const MAX_UPLOAD_SIZE_BYTES = 5 * 1024 * 1024;
 const CLOUDINARY_ALLOWED_FORMATS = "jpg,jpeg,png,webp";
-const CLOUDINARY_FOLDER = "sri-gayathri-products";
+const DEFAULT_CLOUDINARY_FOLDER = "sri-gayathri-products";
+const getCloudinaryFolder = () => {
+  const configured = process.env.CLOUDINARY_FOLDER;
+  return typeof configured === "string" && configured.trim()
+    ? configured.trim()
+    : DEFAULT_CLOUDINARY_FOLDER;
+};
 
 const allowedProductFields = ["name", "category", "subcategory", "image", "images", "mrp", "price", "stock", "description"];
 const SAFE_DATA_IMAGE_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i;
@@ -70,10 +76,11 @@ router.post("/upload-signature", protect, isAdmin, (req, res) => {
     return res.status(503).json({ message: "Image upload service is not configured on the server" });
   }
 
+  const cloudinaryFolder = getCloudinaryFolder();
   const timestamp = Math.floor(Date.now() / 1000);
   const paramsToSign = {
     allowed_formats: CLOUDINARY_ALLOWED_FORMATS,
-    folder: CLOUDINARY_FOLDER,
+    folder: cloudinaryFolder,
     timestamp,
   };
   const signaturePayload = Object.keys(paramsToSign)
@@ -90,7 +97,7 @@ router.post("/upload-signature", protect, isAdmin, (req, res) => {
     timestamp,
     apiKey,
     cloudName,
-    folder: CLOUDINARY_FOLDER,
+    folder: cloudinaryFolder,
     allowed_formats: CLOUDINARY_ALLOWED_FORMATS,
   });
 });

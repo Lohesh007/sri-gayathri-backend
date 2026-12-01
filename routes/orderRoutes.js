@@ -27,12 +27,7 @@ const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => {
 });
 
 
-// ADMIN EMAILS
-const ADMIN_EMAILS = [
-  "loheshwaran311@gmail.com",
-  "srigayathri444@gmail.com",
-  "gayathrivijaya01@gmail.com"
-];
+const { getAdminEmails } = require("../config/adminEmails");
 
 /* ======================================================
       1️⃣  PLACE ORDER  (AFTER PAYMENT SUCCESS)
@@ -156,7 +151,7 @@ router.post("/place", authenticate, async (req, res) => {
         reason
       );
       (async () => {
-        for (const email of ADMIN_EMAILS) {
+        for (const email of getAdminEmails()) {
           try {
             await sendEmail(email, `URGENT Reconciliation Required #${order._id.toString().slice(-6)} (StockIssue)`, reconHtml);
           } catch (err) {
@@ -242,7 +237,7 @@ router.post("/place", authenticate, async (req, res) => {
 
     // Send emails in background (non-blocking)
     (async () => {
-      for (const email of ADMIN_EMAILS) {
+      for (const email of getAdminEmails()) {
         try {
           await sendEmail(email, `New Order Received #${order._id.toString().slice(-6)}`, adminEmailHtml);
         } catch (adminEmailErr) {
@@ -344,7 +339,7 @@ router.put("/cancel/:id", authenticate, async (req, res) => {
       order.customerName || (existing.user && existing.user.username) || "Customer",
       order.totalAmount
     );
-    for (const email of ADMIN_EMAILS) {
+    for (const email of getAdminEmails()) {
       try {
         await sendEmail(email, `Order Cancelled by Customer #${order._id.toString().slice(-6)}`, adminEmailHtml);
       } catch (adminEmailErr) {
@@ -494,7 +489,7 @@ router.put("/:id/update-shipping", authenticate, async (req, res) => {
       order.address,
       order.deliveryInstructions
     );
-    for (const email of ADMIN_EMAILS) {
+    for (const email of getAdminEmails()) {
       try {
         await sendEmail(email, `Order #${order._id.toString().slice(-6)} Shipping Details Updated`, adminEmailHtml);
       } catch (err) {

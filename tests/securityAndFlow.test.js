@@ -943,4 +943,161 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
       Product.updateOne = origUpdateOne;
     }
   });
+
+  test("staging safety: EXPECTED_DB_NAME verifies startup database identity without logging URI", async () => {
+    const connectDB = require("../config/db");
+    const prevExpected = process.env.EXPECTED_DB_NAME;
+    const prevUri = process.env.MONGO_URI;
+    process.env.MONGO_URI = "mongodb+srv://secret_user:secret_pass@cluster.example.net/sri_gayathri_staging";
+
+    const logs = [];
+    const errors = [];
+    const origLog = console.log;
+    const origError = console.error;
+    console.log = (...args) => logs.push(args.join(" "));
+    console.error = (...args) => errors.push(args.join(" "));
+
+    let disconnectCount = 0;
+    let exitCode = null;
+    const mockDisconnect = async () => {
+      disconnectCount++;
+    };
+    const mockExit = (code) => {
+      exitCode = code;
+    };
+
+    try {
+      // Matching DB name succeeds
+      process.env.EXPECTED_DB_NAME = "sri_gayathri_staging";
+      const okConn = await connectDB({
+        connect: async () => ({ connection: { name: "sri_gayathri_staging", host: "cluster.example.net" } }),
+        disconnect: mockDisconnect,
+        exit: mockExit,
+      });
+      assert.equal(okConn.connection.name, "sri_gayathri_staging");
+      assert.equal(exitCode, null);
+      assert.equal(disconnectCount, 0);
+      assert.ok(logs.some((l) => l.includes("sri_gayathri_staging")));
+      assert.ok(!logs.some((l) => l.includes("secret_user") || l.includes("secret_pass")));
+
+      // Mismatched DB name disconnects cleanly and aborts startup
+      process.env.EXPECTED_DB_NAME = "sri_gayathri_staging";
+      const badConn = await connectDB({
+        connect: async () => ({ connection: { name: "production_db", host: "prod.example.net" } }),
+        disconnect: mockDisconnect,
+        exit: mockExit,
+      });
+      assert.equal(badConn, null);
+      assert.equal(disconnectCount, 1);
+      assert.equal(exitCode, 1);
+      assert.ok(errors.some((e) => e.includes("does not match EXPECTED_DB_NAME")));
+      assert.ok(!errors.some((e) => e.includes("secret_user") || e.includes("secret_pass")));
+    } finally {
+      console.log = origLog;
+      console.error = origError;
+      if (prevExpected === undefined) delete process.env.EXPECTED_DB_NAME;
+      else process.env.EXPECTED_DB_NAME = prevExpected;
+      if (prevUri === undefined) delete process.env.MONGO_URI;
+      else process.env.MONGO_URI = prevUri;
+    }
+  });
+
+  test("staging safety: ADMIN_EMAILS override, CLOUDINARY_FOLDER override, and STAGING_STRICT_CORS preserve defaults", async () => {
+    const prevAdminEmails = process.env.ADMIN_EMAILS;
+    const prevFolder = process.env.CLOUDINARY_FOLDER;
+    const prevStrictCors = process.env.STAGING_STRICT_CORS;
+    const prevFrontendUrl = process.env.FRONTEND_URL;
+
+    try {
+      // 1. Default ADMIN_EMAILS & CLOUDINARY_FOLDER remain intact when unset
+      delete process.env.ADMIN_EMAILS;
+      delete process.env.CLOUDINARY_FOLDER;
+      const { getAdminEmails, DEFAULT_ADMIN_EMAILS } = require("../config/adminEmails");
+      assert.deepEqual(getAdminEmails(), [...DEFAULT_ADMIN_EMAILS]);
+
+      const { token: adminToken } = await seedUser({ email: "admin-override@example.com", mobile: "9000000080", isAdmin: true });
+      const defaultSig = await api("POST", "/api/products/upload-signature", {
+        token: adminToken,
+        body: { fileType: "image/jpeg", fileSize: 1024 },
+      });
+      assert.equal(defaultSig.status, 200);
+      assert.equal(defaultSig.json.folder, "sri-gayathri-products");
+
+      // 2. CLOUDINARY_FOLDER override uses staging_products without exposing secret
+      process.env.CLOUDINARY_FOLDER = "staging_products";
+      const stagingSig = await api("POST", "/api/products/upload-signature", {
+        token: adminToken,
+        body: { fileType: "image/png", fileSize: 2048 },
+      });
+      assert.equal(stagingSig.status, 200);
+      assert.equal(stagingSig.json.folder, "staging_products");
+      assert.equal(stagingSig.json.apiSecret, undefined);
+
+      // 3. ADMIN_EMAILS override directs order/reconciliation alerts only to staging inbox
+      process.env.ADMIN_EMAILS = "staging-alerts@example.com, qa-admin@example.com";
+      assert.deepEqual(getAdminEmails(), ["staging-alerts@example.com", "qa-admin@example.com"]);
+      sentEmails.length = 0;
+
+      const { token: buyerToken } = await seedUser({ email: "buyer-stg@example.com", mobile: "9000000081" });
+      const p1 = seedProduct({ price: 150, mrp: 200, stock: 5 });
+      await api("POST", "/api/cart/add", { token: buyerToken, body: { productId: p1._id, quantity: 1 } });
+      const orderCreated = await api("POST", "/api/payment/create-order", { token: buyerToken, body: {} });
+      const rzpOrderId = orderCreated.json.orderId;
+      const placeRes = await api("POST", "/api/orders/place", {
+        token: buyerToken,
+        body: { razorpay_order_id: rzpOrderId, razorpay_payment_id: "pay_stg_1", razorpay_signature: signPayment(rzpOrderId, "pay_stg_1") },
+      });
+      assert.equal(placeRes.status, 200);
+      await new Promise((r) => setTimeout(r, 20));
+      const recipients = sentEmails.map((e) => e.to);
+      assert.ok(recipients.includes("staging-alerts@example.com"));
+      assert.ok(recipients.includes("qa-admin@example.com"));
+      for (const prodEmail of DEFAULT_ADMIN_EMAILS) {
+        assert.ok(!recipients.includes(prodEmail));
+      }
+
+      // 4. Production CORS defaults intact when STAGING_STRICT_CORS is unset
+      delete process.env.STAGING_STRICT_CORS;
+      process.env.FRONTEND_URL = "https://www.srigayathrireligious.com";
+      const prodCors = await api("GET", "/api/products", {
+        headers: { Origin: "https://sri-gayathri-fancy-religious.netlify.app" },
+      });
+      assert.equal(prodCors.headers.get("access-control-allow-origin"), "https://sri-gayathri-fancy-religious.netlify.app");
+
+      // 5. STAGING_STRICT_CORS=true allows ONLY FRONTEND_URL and rejects production/unrelated origins
+      process.env.STAGING_STRICT_CORS = "true";
+      process.env.FRONTEND_URL = "https://sri-gayathri-staging.netlify.app";
+
+      const allowedStg = await api("OPTIONS", "/api/products", {
+        headers: {
+          Origin: "https://sri-gayathri-staging.netlify.app",
+          "Access-Control-Request-Method": "GET",
+        },
+      });
+      assert.equal(allowedStg.headers.get("access-control-allow-origin"), "https://sri-gayathri-staging.netlify.app");
+
+      for (const blockedOrigin of [
+        "https://www.srigayathrireligious.com",
+        "https://sri-gayathri-fancy-religious.netlify.app",
+        "https://evil.example.com",
+      ]) {
+        const rejected = await api("OPTIONS", "/api/products", {
+          headers: {
+            Origin: blockedOrigin,
+            "Access-Control-Request-Method": "GET",
+          },
+        });
+        assert.equal(rejected.headers.get("access-control-allow-origin"), null);
+      }
+    } finally {
+      if (prevAdminEmails === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdminEmails;
+      if (prevFolder === undefined) delete process.env.CLOUDINARY_FOLDER;
+      else process.env.CLOUDINARY_FOLDER = prevFolder;
+      if (prevStrictCors === undefined) delete process.env.STAGING_STRICT_CORS;
+      else process.env.STAGING_STRICT_CORS = prevStrictCors;
+      if (prevFrontendUrl === undefined) delete process.env.FRONTEND_URL;
+      else process.env.FRONTEND_URL = prevFrontendUrl;
+    }
+  });
 });

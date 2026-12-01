@@ -35,22 +35,28 @@ app.use(helmet({
 }));
 app.use(cookieParser());
 
-const allowedOrigins = new Set([
+const PRODUCTION_ALLOWED_ORIGINS = [
   "https://sri-gayathri-fancy-religious.netlify.app",
   "https://www.srigayathrireligious.com",
   "https://srigayathrireligious.com",
   "http://localhost:3000",
-]);
-if (process.env.FRONTEND_URL) {
-  try {
-    allowedOrigins.add(new URL(process.env.FRONTEND_URL).origin);
-  } catch {
-    console.warn("FRONTEND_URL is not a valid URL; it will not be added to CORS allowlist.");
+];
+
+const getAllowedOrigins = () => {
+  const strictStaging = process.env.STAGING_STRICT_CORS === "true";
+  const allowed = new Set(strictStaging ? [] : PRODUCTION_ALLOWED_ORIGINS);
+  if (process.env.FRONTEND_URL) {
+    try {
+      allowed.add(new URL(process.env.FRONTEND_URL).origin);
+    } catch {
+      console.warn("FRONTEND_URL is not a valid URL; it will not be added to CORS allowlist.");
+    }
   }
-}
+  return allowed;
+};
 
 app.use(cors({
-  origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
+  origin: (origin, callback) => callback(null, !origin || getAllowedOrigins().has(origin)),
   credentials: true,
 }));
 app.use(express.json({
@@ -91,3 +97,4 @@ if (require.main === module) {
 
 module.exports = app;
 module.exports.validateRequiredEnv = validateRequiredEnv;
+module.exports.getAllowedOrigins = getAllowedOrigins;

@@ -7,6 +7,7 @@ const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const sendEmail = require("../utils/sendEmail");
 const { getVerificationEmail, getResetPasswordEmail } = require("../utils/emailTemplates");
+const { getAdminEmails } = require("../config/adminEmails");
 const authenticate = require("../middleware/authMiddleware");
 const loginLimiter = require("../middleware/loginLimiter");
 const rateLimit = require("express-rate-limit");
@@ -116,12 +117,7 @@ router.post("/login", loginLimiter, async (req, res) => {
     if (!match) return res.status(400).json({ message: "Invalid email/mobile or password" });
 
     // Dynamic Admin Role Synchronization
-    const ADMIN_EMAILS_CHECK = [
-      "loheshwaran311@gmail.com",
-      "srigayathri444@gmail.com",
-      "gayathrivijaya01@gmail.com"
-    ];
-    if (ADMIN_EMAILS_CHECK.includes(String(user.email).toLowerCase()) && !user.isAdmin) {
+    if (getAdminEmails().includes(String(user.email).toLowerCase()) && !user.isAdmin) {
       user.isAdmin = true;
       await user.save();
     }
