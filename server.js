@@ -2,50 +2,64 @@ const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
 const cookieParser = require("cookie-parser");
-require("dotenv").config();
+if (process.env.NODE_ENV !== "test") {
+  require("dotenv").config();
+}
 const connectDB = require("./config/db");
+const { getAllowedOrigins } = require("./config/corsOrigins");
 
-connectDB();
+const REQUIRED_ENV_VARS = [
+  "MONGO_URI",
+  "JWT_SECRET",
+  "RAZORPAY_KEY_ID",
+  "RAZORPAY_KEY_SECRET",
+  "EMAIL_API_SECRET",
+];
+
+const validateRequiredEnv = () => {
+  const missing = REQUIRED_ENV_VARS.filter((name) => !process.env[name]);
+  if (missing.length > 0) {
+    throw new Error(`Missing required environment variables: ${missing.join(", ")}`);
+  }
+  if (!process.env.RAZORPAY_WEBHOOK_SECRET) {
+    console.warn("RAZORPAY_WEBHOOK_SECRET is not configured; Razorpay webhooks will return 401 until set.");
+  }
+};
 
 const app = express();
 
-app.enable("trust proxy"); // Trust proxy for HTTPS cookies from Render/Heroku proxy load balancers
+// Render forwards traffic through one proxy; needed for secure cookies and rate-limit client IPs.
+app.set("trust proxy", 1);
 
 app.use(helmet({
-  contentSecurityPolicy: false, // Keep disabled to allow Razorpay and Cloudinary asset load scripts
+  contentSecurityPolicy: false, // CSP will be enabled after verifying all third-party script/style requirements.
 }));
-
 app.use(cookieParser());
 
-const allowedOrigins = [
-  "https://sri-gayathri-fancy-religious.netlify.app",
-  "https://sri-gayathri-fancy-religious.netlify.app/",
-  "http://localhost:3000",
-  "http://localhost:3000/"
-];
+app.use(cors({
+  origin: (origin, callback) => callback(null, !origin || getAllowedOrigins().has(origin)),
+  credentials: true,
+}));
+app.use(express.json({
+  limit: "2mb",
+  verify: (req, res, buf) => {
+    const cleanPath = (req.originalUrl || "").split("?")[0];
+    if (cleanPath === "/api/payment/webhook") req.rawBody = Buffer.from(buf);
+  },
+}));
 
-if (process.env.FRONTEND_URL) {
-  const cleanUrl = process.env.FRONTEND_URL.replace(/\/$/, "");
-  allowedOrigins.push(cleanUrl);
-  allowedOrigins.push(cleanUrl + "/");
-}
-
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin) || origin.endsWith(".netlify.app") || origin.includes("localhost")) {
-        callback(null, true);
-      } else {
-        callback(null, true);
-      }
-    },
-    credentials: true,
-  })
-);
-app.use(express.json({ limit: "10mb" }));
+app.use((err, req, res, next) => {
+  if (err && err.type === "entity.parse.failed") {
+    return res.status(400).json({ message: "Invalid JSON payload" });
+  }
+  if (err && err.type === "entity.too.large") {
+    return res.status(413).json({ message: "Request payload too large" });
+  }
+  return next(err);
+});
 
 app.get("/", (req, res) => {
-  res.status(200).send("Sri Gayathri API is running 🚀");
+  res.status(200).send("Sri Gayathri API is running");
 });
 
 app.use("/api/users", require("./routes/userRoutes"));
@@ -55,6 +69,13 @@ app.use("/api/orders", require("./routes/orderRoutes"));
 app.use("/api/categories", require("./routes/categoryRoutes"));
 app.use("/api/payment", require("./routes/paymentRoutes"));
 
+if (require.main === module) {
+  validateRequiredEnv();
+  connectDB();
+  const PORT = process.env.PORT || 5000;
+  app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+}
 
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+module.exports = app;
+module.exports.validateRequiredEnv = validateRequiredEnv;
+module.exports.getAllowedOrigins = getAllowedOrigins;

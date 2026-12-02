@@ -1,0 +1,1198 @@
+const { test, describe, before, after, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const crypto = require("node:crypto");
+const mongoose = require("mongoose");
+const axios = require("axios");
+const jwt = require("jsonwebtoken");
+const bcrypt = require("bcryptjs");
+
+// Configure isolated test environment BEFORE loading app/routes (never real credentials)
+process.env.NODE_ENV = "test";
+process.env.JWT_SECRET = "test-jwt-secret-key-for-automated-suite-only";
+process.env.RAZORPAY_KEY_ID = "rzp_test_mock_key_id";
+process.env.RAZORPAY_KEY_SECRET = "rzp_test_mock_key_secret";
+process.env.RAZORPAY_WEBHOOK_SECRET = "test_webhook_secret_only";
+process.env.EMAIL_API_SECRET = "test_email_api_secret_only";
+process.env.EMAIL_FUNCTION_URL = "http://localhost:9999/.netlify/functions/send-email";
+process.env.FRONTEND_URL = "https://www.srigayathrireligious.com";
+process.env.CLOUDINARY_CLOUD = "mock_cloud";
+process.env.CLOUDINARY_KEY = "mock_cloudinary_key";
+process.env.CLOUDINARY_SECRET = "mock_cloudinary_secret_only";
+
+const User = require("../models/User");
+const PendingRegistration = require("../models/PendingRegistration");
+const Product = require("../models/Product");
+const Cart = require("../models/Cart");
+const Order = require("../models/Order");
+const paymentRouter = require("../routes/paymentRoutes");
+const sendEmail = require("../utils/sendEmail");
+const app = require("../server");
+
+// ---------------------------------------------------------------------------
+// In-Memory Mongoose Store & Mock Infrastructure (zero production DB access)
+// ---------------------------------------------------------------------------
+const stores = {
+  users: [],
+  pending: [],
+  products: [],
+  carts: [],
+  orders: [],
+};
+
+const sentEmails = [];
+let emailShouldFail = false;
+let mockRazorpayOrderCounter = 1;
+
+const newOid = () => new mongoose.Types.ObjectId();
+function clone(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (v instanceof mongoose.Types.ObjectId) return new mongoose.Types.ObjectId(v.toString());
+  if (v instanceof Date) return new Date(v.getTime());
+  if (Array.isArray(v)) return v.map(clone);
+  const out = {};
+  for (const [k, val] of Object.entries(v)) out[k] = clone(val);
+  return out;
+}
+
+function matchesQuery(doc, query = {}) {
+  for (const [key, cond] of Object.entries(query)) {
+    if (key === "$or") {
+      if (!cond.some((sub) => matchesQuery(doc, sub))) return false;
+      continue;
+    }
+    const val = key.includes(".")
+      ? key.split(".").reduce((acc, k) => (acc == null ? undefined : acc[k]), doc)
+      : doc[key];
+    const norm = (x) => (x instanceof mongoose.Types.ObjectId ? x.toString() : x);
+    if (cond && typeof cond === "object" && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
+      if ("$ne" in cond && norm(val) === norm(cond.$ne)) return false;
+      if ("$gt" in cond && !(new Date(val) > new Date(cond.$gt))) return false;
+      if ("$gte" in cond && !(Number(val) >= Number(cond.$gte))) return false;
+      if ("$in" in cond && !cond.$in.map(norm).includes(norm(val))) return false;
+      if ("$nin" in cond && cond.$nin.map(norm).includes(norm(val))) return false;
+    } else {
+      if (norm(val) !== norm(cond)) return false;
+    }
+  }
+  return true;
+}
+
+function makeQuery(arr, initialQuery, single = false) {
+  let list = arr.filter((d) => matchesQuery(d, initialQuery));
+  const q = {
+    _select: null,
+    sort(spec) {
+      const [[field, dir]] = Object.entries(spec);
+      list = [...list].sort((a, b) => (a[field] > b[field] ? dir : a[field] < b[field] ? -dir : 0));
+      return q;
+    },
+    select(fields) {
+      q._select = fields;
+      return q;
+    },
+    populate(path, selectFields) {
+      q._populate = { path, selectFields };
+      return q;
+    },
+    async exec() {
+      const wrapOne = (raw) => {
+        if (!raw) return null;
+        const copy = wrapDoc(raw);
+        if (q._select === "-password") delete copy.password;
+        if (q._populate && q._populate.path === "user") {
+          const u = stores.users.find((x) => x._id.toString() === String(raw.user));
+          if (u) copy.user = { _id: u._id, username: u.username, email: u.email, mobile: u.mobile };
+        }
+        return copy;
+      };
+      if (single) return wrapOne(list[0] || null);
+      return list.map(wrapOne);
+    },
+    then(resolve, reject) {
+      return q.exec().then(resolve, reject);
+    },
+  };
+  return q;
+}
+
+function attachCartHelpers(doc) {
+  if (!doc._raw || doc._storeName !== "carts") return;
+  doc.items = (doc.items || []).map((item) => ({
+    ...item,
+    _id: item._id || newOid(),
+  }));
+  doc.items.id = function (id) {
+    return this.find((it) => it._id.toString() === String(id)) || null;
+  };
+  doc.populate = async function (path) {
+    if (path === "items.productId") {
+      doc.items = doc.items.map((item) => {
+        const prod = stores.products.find((p) => p._id.toString() === String(item.productId));
+        return {
+          ...item,
+          productId: prod ? { _id: prod._id, stock: prod.stock, price: prod.price } : null,
+        };
+      });
+    }
+    return doc;
+  };
+}
+
+function wrapDoc(raw, storeName) {
+  if (!raw) return null;
+  const doc = clone(raw);
+  Object.defineProperty(doc, "_raw", { value: raw, enumerable: false });
+  Object.defineProperty(doc, "_storeName", { value: storeName, enumerable: false });
+  if (storeName === "carts") attachCartHelpers(doc);
+
+  doc.save = async function () {
+    if (storeName === "users" && !doc.passwordHashIsPreHashed && doc.password && !doc.password.startsWith("$2")) {
+      doc.password = await bcrypt.hash(doc.password, 10);
+    }
+    if (storeName === "orders" && doc.razorpayPaymentId) {
+      const dup = stores.orders.find(
+        (o) => o._id.toString() !== doc._id.toString() && o.razorpayPaymentId === doc.razorpayPaymentId
+      );
+      if (dup) {
+        const err = new Error("Duplicate razorpayPaymentId");
+        err.code = 11000;
+        throw err;
+      }
+    }
+    const targetArr = stores[storeName];
+    const idx = targetArr.findIndex((x) => x._id.toString() === doc._id.toString());
+    const plain = { ...doc };
+    if (storeName === "carts") {
+      plain.items = (doc.items || []).map((it) => ({
+        _id: it._id || newOid(),
+        productId: it.productId && it.productId._id ? it.productId._id : it.productId,
+        name: it.name,
+        price: it.price,
+        quantity: it.quantity,
+        image: it.image,
+      }));
+    }
+    if (idx === -1) targetArr.push(plain);
+    else targetArr[idx] = plain;
+    return doc;
+  };
+  return doc;
+}
+
+function installModelMocks(Model, storeName, defaultsFn = () => ({})) {
+  const arr = () => stores[storeName];
+
+  Model.find = (query = {}) => makeQuery(arr(), query, false);
+  Model.findOne = (query = {}) => {
+    const q = makeQuery(arr(), query, true);
+    const origExec = q.exec.bind(q);
+    q.exec = async () => {
+      const found = arr().find((d) => matchesQuery(d, query));
+      if (!found) return null;
+      const doc = wrapDoc(found, storeName);
+      if (q._select === "-password") delete doc.password;
+      if (q._populate && q._populate.path === "user") {
+        const u = stores.users.find((x) => x._id.toString() === String(found.user));
+        if (u) doc.user = { _id: u._id, username: u.username, email: u.email, mobile: u.mobile };
+      }
+      return doc;
+    };
+    return q;
+  };
+  Model.findById = (id) => {
+    if (!mongoose.Types.ObjectId.isValid(String(id))) {
+      const err = new Error("Cast to ObjectId failed");
+      return {
+        select: () => Promise.reject(err),
+        populate: () => Promise.reject(err),
+        then: (_, rej) => Promise.reject(err).catch(rej),
+      };
+    }
+    return Model.findOne({ _id: String(id) });
+  };
+  Model.create = async (data) => {
+    const inst = new Model(data);
+    await inst.save();
+    return inst;
+  };
+  Model.deleteMany = async (query = {}) => {
+    const before = arr().length;
+    stores[storeName] = arr().filter((d) => !matchesQuery(d, query));
+    return { deletedCount: before - arr().length };
+  };
+  Model.deleteOne = async (query = {}) => {
+    const idx = arr().findIndex((d) => matchesQuery(d, query));
+    if (idx === -1) return { deletedCount: 0 };
+    arr().splice(idx, 1);
+    return { deletedCount: 1 };
+  };
+  Model.findByIdAndDelete = async (id) => {
+    if (!mongoose.Types.ObjectId.isValid(String(id))) throw new Error("Invalid ID");
+    const idx = arr().findIndex((d) => d._id.toString() === String(id));
+    if (idx === -1) return null;
+    const [removed] = arr().splice(idx, 1);
+    return wrapDoc(removed, storeName);
+  };
+  Model.updateOne = async (query, update) => {
+    const target = arr().find((d) => matchesQuery(d, query));
+    if (!target) return { matchedCount: 0, modifiedCount: 0 };
+    applyUpdate(target, update);
+    return { matchedCount: 1, modifiedCount: 1 };
+  };
+  Model.findOneAndUpdate = async (query, update) => {
+    const target = arr().find((d) => matchesQuery(d, query));
+    if (!target) return null;
+    applyUpdate(target, update);
+    return wrapDoc(target, storeName);
+  };
+  Model.findByIdAndUpdate = async (id, update) => {
+    if (!mongoose.Types.ObjectId.isValid(String(id))) throw new Error("Invalid ID");
+    const target = arr().find((d) => d._id.toString() === String(id));
+    if (!target) return null;
+    applyUpdate(target, update);
+    return wrapDoc(target, storeName);
+  };
+
+  // Override save prototype for `new Model(...)`
+  Model.prototype.save = async function () {
+    const plain = { _id: this._id || newOid(), ...defaultsFn(), ...this.toObject() };
+    if (storeName === "users") {
+      if (stores.users.some((u) => u._id.toString() !== plain._id.toString() && (u.email === plain.email || u.mobile === plain.mobile))) {
+        const err = new Error("Duplicate user");
+        err.code = 11000;
+        throw err;
+      }
+      if (!this.passwordHashIsPreHashed && plain.password && !plain.password.startsWith("$2")) {
+        plain.password = await bcrypt.hash(plain.password, 10);
+      }
+    }
+    if (storeName === "orders" && plain.razorpayPaymentId) {
+      const dup = stores.orders.find(
+        (o) => o._id.toString() !== plain._id.toString() && o.razorpayPaymentId === plain.razorpayPaymentId
+      );
+      if (dup) {
+        const err = new Error("Duplicate paymentId");
+        err.code = 11000;
+        throw err;
+      }
+    }
+    plain.createdAt = plain.createdAt || new Date();
+    const idx = arr().findIndex((x) => x._id.toString() === plain._id.toString());
+    if (idx === -1) arr().push(plain);
+    else arr()[idx] = plain;
+    this._id = plain._id;
+    return this;
+  };
+}
+
+function applyUpdate(target, update) {
+  if (update.$set) {
+    for (const [k, v] of Object.entries(update.$set)) target[k] = clone(v);
+  }
+  if (update.$inc) {
+    for (const [k, v] of Object.entries(update.$inc)) target[k] = (target[k] || 0) + v;
+  }
+}
+
+let server;
+let baseUrl;
+let origAxiosPost;
+
+before(async () => {
+  installModelMocks(User, "users", () => ({ isVerified: false, isAdmin: false }));
+  installModelMocks(PendingRegistration, "pending");
+  installModelMocks(Product, "products", () => ({ images: [], reviews: [], rating: 0, numReviews: 0 }));
+  installModelMocks(Cart, "carts", () => ({ items: [] }));
+  installModelMocks(Order, "orders", () => ({ status: "Pending", createdAt: new Date() }));
+
+  origAxiosPost = axios.post;
+  axios.post = async (url, data) => {
+    if (emailShouldFail) throw new Error("Mock SMTP outage");
+    sentEmails.push({ url, to: data.to, subject: data.subject, html: data.html });
+    return { status: 200, data: { message: "Mock email sent" } };
+  };
+
+  paymentRouter.setRazorpayClient({
+    orders: {
+      create: async (opts) => ({
+        id: `order_mock_${mockRazorpayOrderCounter++}`,
+        amount: opts.amount,
+        currency: opts.currency,
+      }),
+    },
+  });
+
+  server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  axios.post = origAxiosPost;
+  paymentRouter.setRazorpayClient(null);
+  if (server) await new Promise((resolve) => server.close(resolve));
+});
+
+beforeEach(() => {
+  stores.users = [];
+  stores.pending = [];
+  stores.products = [];
+  stores.carts = [];
+  stores.orders = [];
+  sentEmails.length = 0;
+  emailShouldFail = false;
+});
+
+async function api(method, path, { body, token, headers = {}, rawBody } = {}) {
+  const reqHeaders = { ...headers };
+  if (token) reqHeaders.Authorization = `Bearer ${token}`;
+  let payload;
+  if (rawBody !== undefined) {
+    payload = rawBody;
+    reqHeaders["Content-Type"] = reqHeaders["Content-Type"] || "application/json";
+  } else if (body !== undefined) {
+    payload = JSON.stringify(body);
+    reqHeaders["Content-Type"] = "application/json";
+  }
+  const res = await fetch(`${baseUrl}${path}`, { method, headers: reqHeaders, body: payload });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* plain text */ }
+  return { status: res.status, text, json, headers: res.headers };
+}
+
+function signPayment(orderId, paymentId) {
+  return crypto
+    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+    .update(`${orderId}|${paymentId}`)
+    .digest("hex");
+}
+
+function signWebhook(rawStr) {
+  return crypto
+    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
+    .update(Buffer.from(rawStr, "utf8"))
+    .digest("hex");
+}
+
+async function seedUser({ username = "Test User", email = "user@example.com", mobile = "9123456789", address = "12 Church St, Velankanni", password = "Password@123", isAdmin = false, isVerified = true } = {}) {
+  const passwordHash = await bcrypt.hash(password, 10);
+  const u = { _id: newOid(), username, email: email.toLowerCase(), mobile, address, password: passwordHash, isAdmin, isVerified };
+  stores.users.push(u);
+  const token = jwt.sign({ id: u._id }, process.env.JWT_SECRET, { expiresIn: "1d", algorithm: "HS256" });
+  return { user: u, token };
+}
+
+function seedProduct({ name = "Wooden Rosary", category = "Rosaries", subcategory = "wood rosary", price = 150, mrp = 200, stock = 10, image = "https://res.cloudinary.com/demo/image/upload/sample.jpg" } = {}) {
+  const p = { _id: newOid(), name, category, subcategory, price, mrp, stock, image, images: [image], description: "Blessed rosary", reviews: [], rating: 0, numReviews: 0, createdAt: new Date() };
+  stores.products.push(p);
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Authentication, Registration, Password Reset & Rate Limiting
+// ---------------------------------------------------------------------------
+describe("Authentication & Account Security", () => {
+  test("signup stores hashed password in PendingRegistration and verifies email exactly once without double hashing", async () => {
+    const reg = await api("POST", "/api/users/register", {
+      body: {
+        username: "Mary Devotee",
+        email: "Mary.Devotee@Example.com",
+        mobile: "9876501234",
+        address: "Beach Road, Velankanni",
+        password: "StrongPass@123",
+      },
+    });
+    assert.equal(reg.status, 200);
+    assert.equal(stores.users.length, 0);
+    assert.equal(stores.pending.length, 1);
+    assert.notEqual(stores.pending[0].passwordHash, "StrongPass@123");
+    assert.equal(stores.pending[0].email, "mary.devotee@example.com");
+
+    // Extract verification token from outgoing verification email
+    assert.equal(sentEmails.length, 1);
+    const match = sentEmails[0].html.match(/\/verify-email\/([a-f0-9]{64})/);
+    assert.ok(match, "Verification email must contain 64-char hex token");
+    const rawToken = match[1];
+
+    // Verify email once -> creates verified non-admin user
+    const ver1 = await api("GET", `/api/users/verify-email/${rawToken}`);
+    assert.equal(ver1.status, 200);
+    assert.equal(stores.users.length, 1);
+    assert.equal(stores.users[0].isVerified, true);
+    assert.equal(stores.users[0].isAdmin, false);
+    assert.equal(stores.pending.length, 0);
+
+    // Reusing verification token fails
+    const ver2 = await api("GET", `/api/users/verify-email/${rawToken}`);
+    assert.equal(ver2.status, 400);
+
+    // Login works with uppercase email (proves password was NOT double-hashed and email normalized)
+    const login = await api("POST", "/api/users/login", {
+      body: { credential: "MARY.DEVOTEE@EXAMPLE.COM", password: "StrongPass@123" },
+    });
+    assert.equal(login.status, 200);
+    assert.ok(login.json.token);
+  });
+
+  test("rejects NoSQL object injection on login & missing/forged JWT tokens", async () => {
+    await seedUser();
+    const nosql = await api("POST", "/api/users/login", {
+      body: { credential: { $ne: "" }, password: "Password@123" },
+    });
+    assert.equal(nosql.status, 400);
+
+    const noTok = await api("GET", "/api/users/profile");
+    assert.equal(noTok.status, 401);
+
+    const placeholderTok = await api("GET", "/api/users/profile", { token: "authenticated" });
+    assert.equal(placeholderTok.status, 401);
+
+    // Unsigned alg:none JWT must be rejected
+    const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify({ id: stores.users[0]._id })).toString("base64url");
+    const algNone = await api("GET", "/api/users/profile", { token: `${header}.${payload}.` });
+    assert.equal(algNone.status, 401);
+  });
+
+  test("profile update preserves isAdmin flag for admin accounts", async () => {
+    const { token } = await seedUser({ email: "adm@example.com", mobile: "9999988888", isAdmin: true });
+    const res = await api("PUT", "/api/users/update-profile", {
+      token,
+      body: { username: "Admin Updated", address: "New Shrine Road, Velankanni" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.user.isAdmin, true);
+  });
+
+  test("forgot password generates one-time reset token invalidated after password change", async () => {
+    await seedUser({ email: "resetme@example.com" });
+    const forgot = await api("POST", "/api/users/forgot", { body: { email: "ResetMe@Example.com" } });
+    assert.equal(forgot.status, 200);
+    const match = sentEmails[0].html.match(/\/reset\/([A-Za-z0-9._-]+)/);
+    assert.ok(match);
+    const resetToken = match[1];
+
+    const check = await api("GET", `/api/users/reset/${resetToken}`);
+    assert.equal(check.status, 200);
+
+    const reset1 = await api("POST", `/api/users/reset/${resetToken}`, { body: { password: "NewPassword@99" } });
+    assert.equal(reset1.status, 200);
+
+    // Token cannot be reused because password hash changed
+    const reset2 = await api("POST", `/api/users/reset/${resetToken}`, { body: { password: "AnotherPass@99" } });
+    assert.equal(reset2.status, 400);
+  });
+
+  test("fix 2: login rememberMe=false sets session cookie without Max-Age while rememberMe=true persists 7 days", async () => {
+    await seedUser({ email: "cookie-pref@example.com", mobile: "9000000084" });
+
+    const sessLogin = await api("POST", "/api/users/login", {
+      body: { credential: "cookie-pref@example.com", password: "Password@123", rememberMe: false },
+    });
+    assert.equal(sessLogin.status, 200);
+    const sessCookie = sessLogin.headers.get("set-cookie") || "";
+    assert.ok(sessCookie.includes("token="));
+    assert.ok(!/Max-Age=/i.test(sessCookie));
+    assert.ok(!/Expires=/i.test(sessCookie));
+
+    const persistLogin = await api("POST", "/api/users/login", {
+      body: { credential: "cookie-pref@example.com", password: "Password@123", rememberMe: true },
+    });
+    assert.equal(persistLogin.status, 200);
+    const persistCookie = persistLogin.headers.get("set-cookie") || "";
+    assert.match(persistCookie, /Max-Age=604800/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Admin Authorization & Product Validation
+// ---------------------------------------------------------------------------
+describe("Admin Authorization & Product Validation", () => {
+  test("non-admin users receive 403 on admin product and order routes", async () => {
+    const { token: userToken } = await seedUser({ isAdmin: false });
+    const prod = seedProduct();
+
+    assert.equal((await api("POST", "/api/products/add", { token: userToken, body: {} })).status, 403);
+    assert.equal((await api("PUT", `/api/products/${prod._id}`, { token: userToken, body: { price: 100 } })).status, 403);
+    assert.equal((await api("DELETE", `/api/products/${prod._id}`, { token: userToken })).status, 403);
+    assert.equal((await api("GET", "/api/orders/all", { token: userToken })).status, 403);
+    assert.equal((await api("PUT", `/api/orders/status/${newOid()}`, { token: userToken, body: { status: "Shipped" } })).status, 403);
+  });
+
+  test("rejects unsupported product fields, SVG XSS URLs, empty numeric bypass, and price > mrp", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin1@example.com", mobile: "9111122222", isAdmin: true });
+    const validBody = {
+      name: "Silver Cross",
+      category: "Cross",
+      subcategory: "steel cross",
+      image: "https://res.cloudinary.com/demo/image/upload/cross.jpg",
+      images: ["https://res.cloudinary.com/demo/image/upload/cross.jpg"],
+      mrp: 300,
+      price: 250,
+      stock: 5,
+      description: "Pure cross",
+    };
+
+    // Unsupported field
+    assert.equal(
+      (await api("POST", "/api/products/add", { token: adminToken, body: { ...validBody, rating: 5 } })).status,
+      400
+    );
+    // SVG XSS data URL rejected
+    assert.equal(
+      (await api("POST", "/api/products/add", { token: adminToken, body: { ...validBody, image: "data:image/svg+xml;base64,PHN2Zz4=" } })).status,
+      400
+    );
+    // Valid creation succeeds
+    const created = await api("POST", "/api/products/add", { token: adminToken, body: validBody });
+    assert.equal(created.status, 201);
+    const pid = created.json.product._id;
+
+    // Empty string price bypass on PUT must fail (previously Number("") === 0!)
+    assert.equal((await api("PUT", `/api/products/${pid}`, { token: adminToken, body: { price: "" } })).status, 400);
+    // Partial update price > existing mrp must fail
+    assert.equal((await api("PUT", `/api/products/${pid}`, { token: adminToken, body: { price: 999 } })).status, 400);
+    // Query operator injection safely ignored (req.query.category as object)
+    const getRes = await api("GET", "/api/products?category[$ne]=Cross");
+    assert.equal(getRes.status, 200);
+  });
+
+  test("signed Cloudinary upload authorization enforces admin auth, file validation, and hides secret", async () => {
+    const { token: userToken } = await seedUser({ email: "nonadm@example.com", mobile: "9111122233", isAdmin: false });
+    const { token: adminToken } = await seedUser({ email: "admcloud@example.com", mobile: "9111122234", isAdmin: true });
+
+    // Unauthenticated & non-admin blocked
+    assert.equal((await api("POST", "/api/products/upload-signature", { body: { fileType: "image/jpeg", fileSize: 1024 } })).status, 401);
+    assert.equal((await api("POST", "/api/products/upload-signature", { token: userToken, body: { fileType: "image/jpeg", fileSize: 1024 } })).status, 403);
+
+    // Invalid MIME type & oversized upload blocked
+    assert.equal((await api("POST", "/api/products/upload-signature", { token: adminToken, body: { fileType: "image/svg+xml", fileSize: 1024 } })).status, 400);
+    assert.equal((await api("POST", "/api/products/upload-signature", { token: adminToken, body: { fileType: "image/png", fileSize: 6 * 1024 * 1024 } })).status, 400);
+
+    // Valid admin request receives signed authorization matching SHA-1 Cloudinary formula without exposing secret
+    const sigRes = await api("POST", "/api/products/upload-signature", {
+      token: adminToken,
+      body: { fileType: "image/jpeg", fileSize: 204800 },
+    });
+    assert.equal(sigRes.status, 200);
+    assert.equal(sigRes.json.cloudName, "mock_cloud");
+    assert.equal(sigRes.json.apiKey, "mock_cloudinary_key");
+    assert.equal(sigRes.json.apiSecret, undefined);
+    assert.equal(JSON.stringify(sigRes.json).includes("mock_cloudinary_secret_only"), false);
+    const expectedSig = crypto
+      .createHash("sha1")
+      .update(`allowed_formats=${sigRes.json.allowed_formats}&folder=${sigRes.json.folder}&timestamp=${sigRes.json.timestamp}${process.env.CLOUDINARY_SECRET}`)
+      .digest("hex");
+    assert.equal(sigRes.json.signature, expectedSig);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Cart Validation & Database Price Integrity
+// ---------------------------------------------------------------------------
+describe("Cart Quantity, Stock & Price Integrity", () => {
+  test("cart validates integer quantities, enforces stock, ignores client prices, and refreshes stale cart prices", async () => {
+    const { token } = await seedUser();
+    const prod = seedProduct({ price: 250, mrp: 300, stock: 3 });
+
+    // Invalid quantities rejected
+    for (const badQty of [0, -1, 1.5, 100, true, "", 4]) {
+      const r = await api("POST", "/api/cart/add", { token, body: { productId: prod._id, quantity: badQty, price: 1 } });
+      assert.equal(r.status, 400, `Quantity ${String(badQty)} should be rejected`);
+    }
+
+    // Valid add stores DB price (250), ignoring tampered price (1)
+    const addOk = await api("POST", "/api/cart/add", { token, body: { productId: prod._id, quantity: 2, price: 1 } });
+    assert.equal(addOk.status, 200);
+    assert.equal(addOk.json.cart.items[0].price, 250);
+
+    // Price updates in DB -> GET /api/cart refreshes price to 275
+    stores.products[0].price = 275;
+    const cartRes = await api("GET", "/api/cart", { token });
+    assert.equal(cartRes.status, 200);
+    assert.equal(cartRes.json.items[0].price, 275);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Complete Checkout, Razorpay Payment, Webhook, Idempotency & Stock Races
+// ---------------------------------------------------------------------------
+describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
+  test("full happy path: cart -> create-order (DB total) -> verify -> place -> stock decremented once -> cart cleared -> order visible", async () => {
+    const { user, token } = await seedUser();
+    const p1 = seedProduct({ name: "Rosary A", price: 120, mrp: 150, stock: 5 });
+    const p2 = seedProduct({ name: "Cross B", price: 300, mrp: 350, stock: 2 });
+
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 2 } });
+    await api("POST", "/api/cart/add", { token, body: { productId: p2._id, quantity: 1 } });
+
+    const createRes = await api("POST", "/api/payment/create-order", {
+      token,
+      body: { deliveryInstructions: "Call on arrival <script>alert(1)</script>" },
+    });
+    assert.equal(createRes.status, 200);
+    assert.equal(createRes.json.amount, 540); // 120*2 + 300*1
+
+    // Even if product price changes AFTER PendingPayment snapshot, checkout uses snapshot
+    stores.products[0].price = 999;
+
+    const rzpOrderId = createRes.json.orderId;
+    const rzpPaymentId = "pay_mock_happy_1";
+    const sig = signPayment(rzpOrderId, rzpPaymentId);
+
+    const verifyRes = await api("POST", "/api/payment/verify", {
+      token,
+      body: { razorpay_order_id: rzpOrderId, razorpay_payment_id: rzpPaymentId, razorpay_signature: sig },
+    });
+    assert.equal(verifyRes.status, 200);
+
+    const place1 = await api("POST", "/api/orders/place", {
+      token,
+      body: { razorpay_order_id: rzpOrderId, razorpay_payment_id: rzpPaymentId, razorpay_signature: sig },
+    });
+    assert.equal(place1.status, 200);
+    assert.equal(place1.json.order.totalAmount, 540);
+    assert.equal(stores.products[0].stock, 3);
+    assert.equal(stores.products[1].stock, 1);
+
+    // Cart was cleared on server
+    const cartAfter = await api("GET", "/api/cart", { token });
+    assert.equal(cartAfter.json.items.length, 0);
+
+    // Duplicate /place request is idempotent and does NOT double-decrement stock
+    const place2 = await api("POST", "/api/orders/place", {
+      token,
+      body: { razorpay_order_id: rzpOrderId, razorpay_payment_id: rzpPaymentId, razorpay_signature: sig },
+    });
+    assert.equal(place2.status, 200);
+    assert.equal(stores.products[0].stock, 3);
+    assert.equal(stores.products[1].stock, 1);
+
+    // Email HTML escaped product/delivery instructions
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(sentEmails.some((e) => e.to === user.email && e.html.includes("&lt;script&gt;alert(1)&lt;/script&gt;")));
+
+    // Order history shows Pending order
+    const history = await api("GET", "/api/orders", { token });
+    assert.equal(history.status, 200);
+    assert.equal(history.json.length, 1);
+    assert.equal(history.json[0].status, "Pending");
+  });
+
+  test("rejects invalid signatures, cross-user payment theft, and payment replay without creating paid orders", async () => {
+    const { token: tokA } = await seedUser({ email: "a@example.com", mobile: "9000000001" });
+    const { token: tokB } = await seedUser({ email: "b@example.com", mobile: "9000000002" });
+    const prod = seedProduct({ price: 200, mrp: 250, stock: 5 });
+
+    await api("POST", "/api/cart/add", { token: tokA, body: { productId: prod._id, quantity: 1 } });
+    const orderA = await api("POST", "/api/payment/create-order", { token: tokA, body: {} });
+    const rzpOrderA = orderA.json.orderId;
+
+    // Invalid signature rejected
+    const badPlace = await api("POST", "/api/orders/place", {
+      token: tokA,
+      body: { razorpay_order_id: rzpOrderA, razorpay_payment_id: "pay_bad", razorpay_signature: "0".repeat(64) },
+    });
+    assert.equal(badPlace.status, 400);
+    assert.equal(stores.orders[0].status, "PendingPayment");
+    assert.equal(stores.products[0].stock, 5);
+
+    // User B cannot verify or claim User A's paid order
+    const payIdA = "pay_valid_a";
+    const sigA = signPayment(rzpOrderA, payIdA);
+    assert.equal(
+      (await api("POST", "/api/payment/verify", {
+        token: tokB,
+        body: { razorpay_order_id: rzpOrderA, razorpay_payment_id: payIdA, razorpay_signature: sigA },
+      })).status,
+      400
+    );
+    assert.equal(
+      (await api("POST", "/api/orders/place", {
+        token: tokB,
+        body: { razorpay_order_id: rzpOrderA, razorpay_payment_id: payIdA, razorpay_signature: sigA },
+      })).status,
+      400
+    );
+
+    // User A places order A legitimately
+    assert.equal(
+      (await api("POST", "/api/orders/place", {
+        token: tokA,
+        body: { razorpay_order_id: rzpOrderA, razorpay_payment_id: payIdA, razorpay_signature: sigA },
+      })).status,
+      200
+    );
+
+    // Payment replay with payIdA on a NEW Razorpay order B must fail (409)
+    await api("POST", "/api/cart/add", { token: tokB, body: { productId: prod._id, quantity: 1 } });
+    const orderB = await api("POST", "/api/payment/create-order", { token: tokB, body: {} });
+    const rzpOrderB = orderB.json.orderId;
+    const replaySig = signPayment(rzpOrderB, payIdA);
+    const replayRes = await api("POST", "/api/orders/place", {
+      token: tokB,
+      body: { razorpay_order_id: rzpOrderB, razorpay_payment_id: payIdA, razorpay_signature: replaySig },
+    });
+    assert.equal(replayRes.status, 409);
+  });
+
+  test("webhook verifies raw HMAC signature, processes order once, ignores duplicate webhooks, and handles mismatch/stock issues", async () => {
+    const { token } = await seedUser({ email: "wh@example.com", mobile: "9000000010" });
+    const p1 = seedProduct({ name: "Item 1", price: 100, mrp: 120, stock: 5 });
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 2 } });
+    const created = await api("POST", "/api/payment/create-order", { token, body: {} });
+    const orderId = created.json.orderId;
+
+    const payloadObj = {
+      event: "payment.captured",
+      payload: { payment: { entity: { id: "pay_wh_1", order_id: orderId, amount: 20000, currency: "INR" } } },
+    };
+    const rawStr = JSON.stringify(payloadObj);
+
+    // Missing/invalid webhook signatures rejected
+    assert.equal((await api("POST", "/api/payment/webhook", { rawBody: rawStr })).status, 401);
+    assert.equal(
+      (await api("POST", "/api/payment/webhook", { rawBody: rawStr, headers: { "x-razorpay-signature": "bad".repeat(20) } })).status,
+      400
+    );
+
+    // Valid webhook succeeds once
+    const wh1 = await api("POST", "/api/payment/webhook", {
+      rawBody: rawStr,
+      headers: { "x-razorpay-signature": signWebhook(rawStr) },
+    });
+    assert.equal(wh1.status, 200);
+    assert.equal(stores.products[0].stock, 3);
+    assert.equal(stores.orders[0].status, "Pending");
+
+    // Duplicate webhook event does not double-decrement stock
+    const wh2 = await api("POST", "/api/payment/webhook", {
+      rawBody: rawStr,
+      headers: { "x-razorpay-signature": signWebhook(rawStr) },
+    });
+    assert.equal(wh2.status, 200);
+    assert.equal(wh2.text, "already processed");
+    assert.equal(stores.products[0].stock, 3);
+  });
+
+  test("stock race during /place rolls back prior item decrements, preserves payment in StockIssue, and alerts admins", async () => {
+    const { token } = await seedUser({ email: "race@example.com", mobile: "9000000020" });
+    const p1 = seedProduct({ name: "Item First", price: 100, mrp: 150, stock: 5 });
+    const p2 = seedProduct({ name: "Item Second", price: 200, mrp: 250, stock: 1 });
+
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 2 } });
+    await api("POST", "/api/cart/add", { token, body: { productId: p2._id, quantity: 1 } });
+    const created = await api("POST", "/api/payment/create-order", { token, body: {} });
+    const rzpOrderId = created.json.orderId;
+
+    // Simulate another buyer purchasing the last unit of p2 before payment confirmation arrives
+    stores.products[1].stock = 0;
+
+    const rzpPaymentId = "pay_stock_race_1";
+    const placeRes = await api("POST", "/api/orders/place", {
+      token,
+      body: { razorpay_order_id: rzpOrderId, razorpay_payment_id: rzpPaymentId, razorpay_signature: signPayment(rzpOrderId, rzpPaymentId) },
+    });
+    assert.equal(placeRes.status, 409);
+    // p1 was rolled back cleanly from 3 back to 5!
+    assert.equal(stores.products[0].stock, 5);
+    assert.equal(stores.products[1].stock, 0);
+    // Order is recorded as StockIssue with razorpayPaymentId intact (never lost in PendingPayment!)
+    assert.equal(stores.orders[0].status, "StockIssue");
+    assert.equal(stores.orders[0].razorpayPaymentId, rzpPaymentId);
+
+    // Admin reconciliation email was sent
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(sentEmails.some((e) => e.subject.includes("StockIssue")));
+
+    // Order history exposes StockIssue order to customer (not hidden)
+    const history = await api("GET", "/api/orders", { token });
+    assert.equal(history.json.length, 1);
+    assert.equal(history.json[0].status, "StockIssue");
+
+    // Admin cannot accidentally restore stock when cancelling a StockIssue order
+    const { token: adminToken } = await seedUser({ email: "adm2@example.com", mobile: "9000000021", isAdmin: true });
+    const cancelAdmin = await api("PUT", `/api/orders/status/${stores.orders[0]._id}`, {
+      token: adminToken,
+      body: { status: "Cancelled" },
+    });
+    assert.equal(cancelAdmin.status, 200);
+    assert.equal(stores.products[0].stock, 5); // unchanged!
+    assert.equal(stores.products[1].stock, 0); // unchanged!
+  });
+
+  test("order placement still succeeds if email delivery fails, and sendEmail rejects missing EMAIL_API_SECRET", async () => {
+    const { token } = await seedUser({ email: "emailfail@example.com", mobile: "9000000030" });
+    const p1 = seedProduct({ stock: 4 });
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 1 } });
+    const created = await api("POST", "/api/payment/create-order", { token, body: {} });
+
+    emailShouldFail = true;
+    const placeRes = await api("POST", "/api/orders/place", {
+      token,
+      body: {
+        razorpay_order_id: created.json.orderId,
+        razorpay_payment_id: "pay_email_fail",
+        razorpay_signature: signPayment(created.json.orderId, "pay_email_fail"),
+      },
+    });
+    assert.equal(placeRes.status, 200);
+    assert.equal(stores.orders[0].status, "Pending");
+
+    // Direct sendEmail fails safely when EMAIL_API_SECRET is missing
+    const prevSecret = process.env.EMAIL_API_SECRET;
+    delete process.env.EMAIL_API_SECRET;
+    await assert.rejects(() => sendEmail("a@b.com", "Test", "<p>Hi</p>"), /EMAIL_API_SECRET/);
+    process.env.EMAIL_API_SECRET = prevSecret;
+  });
+
+  test("order ownership (IDOR) and atomic single-restoration on cancel", async () => {
+    const { token: tokA } = await seedUser({ email: "own1@example.com", mobile: "9000000041" });
+    const { token: tokB } = await seedUser({ email: "own2@example.com", mobile: "9000000042" });
+    const p1 = seedProduct({ stock: 5 });
+
+    await api("POST", "/api/cart/add", { token: tokA, body: { productId: p1._id, quantity: 2 } });
+    const created = await api("POST", "/api/payment/create-order", { token: tokA, body: {} });
+    await api("POST", "/api/orders/place", {
+      token: tokA,
+      body: {
+        razorpay_order_id: created.json.orderId,
+        razorpay_payment_id: "pay_own_1",
+        razorpay_signature: signPayment(created.json.orderId, "pay_own_1"),
+      },
+    });
+    const orderId = stores.orders[0]._id;
+    assert.equal(stores.products[0].stock, 3);
+
+    // User B blocked from cancelling or editing shipping on User A's order
+    assert.equal((await api("PUT", `/api/orders/cancel/${orderId}`, { token: tokB })).status, 403);
+    assert.equal(
+      (await api("PUT", `/api/orders/${orderId}/update-shipping`, {
+        token: tokB,
+        body: { customerName: "Evil", mobile: "9111111111", address: "Evil Street 123" },
+      })).status,
+      403
+    );
+
+    // Concurrent cancels restore stock ONLY ONCE
+    const [c1, c2] = await Promise.all([
+      api("PUT", `/api/orders/cancel/${orderId}`, { token: tokA }),
+      api("PUT", `/api/orders/cancel/${orderId}`, { token: tokA }),
+    ]);
+    assert.equal([c1.status, c2.status].filter((s) => s === 200).length, 1);
+    assert.equal(stores.products[0].stock, 5);
+  });
+
+  test("login rate limiter returns 429 after exceeding max attempts", async () => {
+    await seedUser({ email: "ratelimit@example.com", mobile: "9000000050" });
+    const statuses = [];
+    for (let i = 0; i < 6; i++) {
+      const res = await api("POST", "/api/users/login", {
+        body: { credential: "ratelimit@example.com", password: "WrongPassword!" },
+      });
+      statuses.push(res.status);
+    }
+    assert.equal(statuses[5], 429);
+  });
+
+  test("webhook amount mismatch records PaymentMismatch and alerts admins; validateRequiredEnv detects missing vars", async () => {
+    const { token } = await seedUser({ email: "mismatch@example.com", mobile: "9000000060" });
+    const p1 = seedProduct({ price: 250, mrp: 300, stock: 3 });
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 1 } });
+    const created = await api("POST", "/api/payment/create-order", { token, body: {} });
+
+    const payloadObj = {
+      event: "order.paid",
+      payload: { payment: { entity: { id: "pay_mismatch_1", order_id: created.json.orderId, amount: 100, currency: "INR" } } },
+    };
+    const rawStr = JSON.stringify(payloadObj);
+    const wh = await api("POST", "/api/payment/webhook", {
+      rawBody: rawStr,
+      headers: { "x-razorpay-signature": signWebhook(rawStr) },
+    });
+    assert.equal(wh.status, 200);
+    assert.equal(wh.text, "payment mismatch recorded");
+    assert.equal(stores.orders[0].status, "PaymentMismatch");
+    assert.equal(stores.products[0].stock, 3);
+    assert.ok(sentEmails.some((e) => e.subject.includes("PaymentMismatch")));
+
+    const prevJwt = process.env.JWT_SECRET;
+    delete process.env.JWT_SECRET;
+    assert.throws(() => app.validateRequiredEnv(), /JWT_SECRET/);
+    process.env.JWT_SECRET = prevJwt;
+  });
+
+  test("database failure mid-stock-decrement rolls back prior items, avoids false Pending state, and alerts admins", async () => {
+    const { token } = await seedUser({ email: "dbfail@example.com", mobile: "9000000070" });
+    const p1 = seedProduct({ name: "DB Fail First", price: 100, mrp: 150, stock: 5 });
+    const p2 = seedProduct({ name: "DB Fail Second", price: 200, mrp: 250, stock: 5 });
+
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 2 } });
+    await api("POST", "/api/cart/add", { token, body: { productId: p2._id, quantity: 1 } });
+    const created = await api("POST", "/api/payment/create-order", { token, body: {} });
+    const rzpOrderId = created.json.orderId;
+    const payId = "pay_dbfail_1";
+
+    const origUpdateOne = Product.updateOne;
+    let callCount = 0;
+    Product.updateOne = async (query, update) => {
+      callCount++;
+      if (callCount === 2) throw new Error("Simulated transient MongoDB write failure");
+      return origUpdateOne(query, update);
+    };
+
+    try {
+      const placeRes = await api("POST", "/api/orders/place", {
+        token,
+        body: {
+          razorpay_order_id: rzpOrderId,
+          razorpay_payment_id: payId,
+          razorpay_signature: signPayment(rzpOrderId, payId),
+        },
+      });
+      assert.equal(placeRes.status, 500);
+      assert.ok(placeRes.json.orderId);
+      assert.equal(stores.products[0].stock, 5); // rolled back!
+      assert.equal(stores.orders[0].status, "StockIssue");
+      assert.equal(stores.orders[0].razorpayPaymentId, payId);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(sentEmails.some((e) => e.subject.includes("StockIssue")));
+    } finally {
+      Product.updateOne = origUpdateOne;
+    }
+  });
+
+  test("staging safety: EXPECTED_DB_NAME verifies startup database identity without logging URI", async () => {
+    const connectDB = require("../config/db");
+    const prevExpected = process.env.EXPECTED_DB_NAME;
+    const prevUri = process.env.MONGO_URI;
+    process.env.MONGO_URI = "mongodb+srv://secret_user:secret_pass@cluster.example.net/sri_gayathri_staging";
+
+    const logs = [];
+    const errors = [];
+    const origLog = console.log;
+    const origError = console.error;
+    console.log = (...args) => logs.push(args.join(" "));
+    console.error = (...args) => errors.push(args.join(" "));
+
+    let disconnectCount = 0;
+    let exitCode = null;
+    const mockDisconnect = async () => {
+      disconnectCount++;
+    };
+    const mockExit = (code) => {
+      exitCode = code;
+    };
+
+    try {
+      // Matching DB name succeeds
+      process.env.EXPECTED_DB_NAME = "sri_gayathri_staging";
+      const okConn = await connectDB({
+        connect: async () => ({ connection: { name: "sri_gayathri_staging", host: "cluster.example.net" } }),
+        disconnect: mockDisconnect,
+        exit: mockExit,
+      });
+      assert.equal(okConn.connection.name, "sri_gayathri_staging");
+      assert.equal(exitCode, null);
+      assert.equal(disconnectCount, 0);
+      assert.ok(logs.some((l) => l.includes("sri_gayathri_staging")));
+      assert.ok(!logs.some((l) => l.includes("secret_user") || l.includes("secret_pass")));
+
+      // Mismatched DB name disconnects cleanly and aborts startup
+      process.env.EXPECTED_DB_NAME = "sri_gayathri_staging";
+      const badConn = await connectDB({
+        connect: async () => ({ connection: { name: "production_db", host: "prod.example.net" } }),
+        disconnect: mockDisconnect,
+        exit: mockExit,
+      });
+      assert.equal(badConn, null);
+      assert.equal(disconnectCount, 1);
+      assert.equal(exitCode, 1);
+      assert.ok(errors.some((e) => e.includes("does not match EXPECTED_DB_NAME")));
+      assert.ok(!errors.some((e) => e.includes("secret_user") || e.includes("secret_pass")));
+    } finally {
+      console.log = origLog;
+      console.error = origError;
+      if (prevExpected === undefined) delete process.env.EXPECTED_DB_NAME;
+      else process.env.EXPECTED_DB_NAME = prevExpected;
+      if (prevUri === undefined) delete process.env.MONGO_URI;
+      else process.env.MONGO_URI = prevUri;
+    }
+  });
+
+  test("staging safety: ADMIN_EMAILS override, CLOUDINARY_FOLDER override, and STAGING_STRICT_CORS preserve defaults", async () => {
+    const prevAdminEmails = process.env.ADMIN_EMAILS;
+    const prevFolder = process.env.CLOUDINARY_FOLDER;
+    const prevStrictCors = process.env.STAGING_STRICT_CORS;
+    const prevFrontendUrl = process.env.FRONTEND_URL;
+
+    try {
+      // 1. Default ADMIN_EMAILS & CLOUDINARY_FOLDER remain intact when unset
+      delete process.env.ADMIN_EMAILS;
+      delete process.env.CLOUDINARY_FOLDER;
+      const { getAdminEmails, DEFAULT_ADMIN_EMAILS } = require("../config/adminEmails");
+      assert.deepEqual(getAdminEmails(), [...DEFAULT_ADMIN_EMAILS]);
+
+      const { token: adminToken } = await seedUser({ email: "admin-override@example.com", mobile: "9000000080", isAdmin: true });
+      const defaultSig = await api("POST", "/api/products/upload-signature", {
+        token: adminToken,
+        body: { fileType: "image/jpeg", fileSize: 1024 },
+      });
+      assert.equal(defaultSig.status, 200);
+      assert.equal(defaultSig.json.folder, "sri-gayathri-products");
+
+      // 2. CLOUDINARY_FOLDER override uses staging_products without exposing secret
+      process.env.CLOUDINARY_FOLDER = "staging_products";
+      const stagingSig = await api("POST", "/api/products/upload-signature", {
+        token: adminToken,
+        body: { fileType: "image/png", fileSize: 2048 },
+      });
+      assert.equal(stagingSig.status, 200);
+      assert.equal(stagingSig.json.folder, "staging_products");
+      assert.equal(stagingSig.json.apiSecret, undefined);
+
+      // 3. ADMIN_EMAILS override directs order/reconciliation alerts only to staging inbox
+      process.env.ADMIN_EMAILS = "staging-alerts@example.com, qa-admin@example.com";
+      assert.deepEqual(getAdminEmails(), ["staging-alerts@example.com", "qa-admin@example.com"]);
+      sentEmails.length = 0;
+
+      const { token: buyerToken } = await seedUser({ email: "buyer-stg@example.com", mobile: "9000000081" });
+      const p1 = seedProduct({ price: 150, mrp: 200, stock: 5 });
+      await api("POST", "/api/cart/add", { token: buyerToken, body: { productId: p1._id, quantity: 1 } });
+      const orderCreated = await api("POST", "/api/payment/create-order", { token: buyerToken, body: {} });
+      const rzpOrderId = orderCreated.json.orderId;
+      const placeRes = await api("POST", "/api/orders/place", {
+        token: buyerToken,
+        body: { razorpay_order_id: rzpOrderId, razorpay_payment_id: "pay_stg_1", razorpay_signature: signPayment(rzpOrderId, "pay_stg_1") },
+      });
+      assert.equal(placeRes.status, 200);
+      await new Promise((r) => setTimeout(r, 20));
+      const recipients = sentEmails.map((e) => e.to);
+      assert.ok(recipients.includes("staging-alerts@example.com"));
+      assert.ok(recipients.includes("qa-admin@example.com"));
+      for (const prodEmail of DEFAULT_ADMIN_EMAILS) {
+        assert.ok(!recipients.includes(prodEmail));
+      }
+
+      // 4. Production CORS defaults intact when STAGING_STRICT_CORS is unset
+      delete process.env.STAGING_STRICT_CORS;
+      process.env.FRONTEND_URL = "https://www.srigayathrireligious.com";
+      const prodCors = await api("GET", "/api/products", {
+        headers: { Origin: "https://sri-gayathri-fancy-religious.netlify.app" },
+      });
+      assert.equal(prodCors.headers.get("access-control-allow-origin"), "https://sri-gayathri-fancy-religious.netlify.app");
+
+      // 5. STAGING_STRICT_CORS=true allows ONLY FRONTEND_URL and rejects production/unrelated origins
+      process.env.STAGING_STRICT_CORS = "true";
+      process.env.FRONTEND_URL = "https://sri-gayathri-staging.netlify.app";
+
+      const allowedStg = await api("OPTIONS", "/api/products", {
+        headers: {
+          Origin: "https://sri-gayathri-staging.netlify.app",
+          "Access-Control-Request-Method": "GET",
+        },
+      });
+      assert.equal(allowedStg.headers.get("access-control-allow-origin"), "https://sri-gayathri-staging.netlify.app");
+
+      for (const blockedOrigin of [
+        "https://www.srigayathrireligious.com",
+        "https://sri-gayathri-fancy-religious.netlify.app",
+        "https://evil.example.com",
+      ]) {
+        const rejected = await api("OPTIONS", "/api/products", {
+          headers: {
+            Origin: blockedOrigin,
+            "Access-Control-Request-Method": "GET",
+          },
+        });
+        assert.equal(rejected.headers.get("access-control-allow-origin"), null);
+      }
+    } finally {
+      if (prevAdminEmails === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdminEmails;
+      if (prevFolder === undefined) delete process.env.CLOUDINARY_FOLDER;
+      else process.env.CLOUDINARY_FOLDER = prevFolder;
+      if (prevStrictCors === undefined) delete process.env.STAGING_STRICT_CORS;
+      else process.env.STAGING_STRICT_CORS = prevStrictCors;
+      if (prevFrontendUrl === undefined) delete process.env.FRONTEND_URL;
+      else process.env.FRONTEND_URL = prevFrontendUrl;
+    }
+  });
+
+  test("fix 1: cookie-only mutations enforce Origin/Referer CSRF check while Bearer and GET remain allowed", async () => {
+    const { token: buyerToken } = await seedUser({ email: "csrf-buyer@example.com", mobile: "9000000085" });
+    const p1 = seedProduct({ price: 120, mrp: 150, stock: 5 });
+
+    // Cookie-only POST without Origin/Referer is blocked (403)
+    const noOrigin = await api("POST", "/api/cart/add", {
+      headers: { Cookie: `token=${buyerToken}` },
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(noOrigin.status, 403);
+
+    // Cookie-only POST from disallowed Origin is blocked (403)
+    const evilOrigin = await api("POST", "/api/cart/add", {
+      headers: { Cookie: `token=${buyerToken}`, Origin: "https://evil.example.com" },
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(evilOrigin.status, 403);
+
+    // Cookie-only GET safely succeeds without CSRF rejection
+    const cookieGet = await api("GET", "/api/users/profile", {
+      headers: { Cookie: `token=${buyerToken}` },
+    });
+    assert.equal(cookieGet.status, 200);
+
+    // Cookie-only POST from allowed store Origin succeeds
+    const validCookiePost = await api("POST", "/api/cart/add", {
+      headers: { Cookie: `token=${buyerToken}`, Origin: "https://www.srigayathrireligious.com" },
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(validCookiePost.status, 200);
+
+    // Bearer-authenticated POST succeeds cleanly regardless of cookie
+    const bearerPost = await api("POST", "/api/cart/add", {
+      token: buyerToken,
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(bearerPost.status, 200);
+  });
+
+  test("fix 4 & 5: verify-email respects ADMIN_EMAILS consistently and GET /reset/:token enforces rate limit", async () => {
+    const prevAdminEmails = process.env.ADMIN_EMAILS;
+    try {
+      process.env.ADMIN_EMAILS = "consistent-admin@example.com";
+
+      const reg = await api("POST", "/api/users/register", {
+        body: {
+          username: "Consistent Admin",
+          email: "consistent-admin@example.com",
+          mobile: "9000000086",
+          address: "Admin Street, Velankanni",
+          password: "StrongPassword@123",
+        },
+      });
+      assert.equal(reg.status, 200);
+      const verifyMail = sentEmails.find((e) => e.to === "consistent-admin@example.com");
+      const verifyToken = verifyMail.html.match(/verify-email\/([a-f0-9]{64})/)[1];
+
+      const verified = await api("GET", `/api/users/verify-email/${verifyToken}`);
+      assert.equal(verified.status, 200);
+      const createdAdmin = stores.users.find((u) => u.email === "consistent-admin@example.com");
+      assert.equal(createdAdmin.isAdmin, true);
+
+      // GET /api/users/reset/:token returns 429 once limit (20 per 15m) is exceeded
+      let lastStatus = 200;
+      for (let i = 0; i < 21; i++) {
+        const res = await api("GET", "/api/users/reset/invalid-token-probe");
+        lastStatus = res.status;
+      }
+      assert.equal(lastStatus, 429);
+    } finally {
+      if (prevAdminEmails === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdminEmails;
+    }
+  });
+});

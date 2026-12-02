@@ -1,50 +1,181 @@
 const express = require("express");
 const router = express.Router();
+const crypto = require("crypto");
 const Product = require("../models/Product");
 const protect = require("../middleware/authMiddleware");
 const isAdmin = require("../middleware/isAdmin");
 
-// ➕ Add Product
-router.post("/add", async (req, res) => {
+const ALLOWED_UPLOAD_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const MAX_UPLOAD_SIZE_BYTES = 5 * 1024 * 1024;
+const CLOUDINARY_ALLOWED_FORMATS = "jpg,jpeg,png,webp";
+const DEFAULT_CLOUDINARY_FOLDER = "sri-gayathri-products";
+const getCloudinaryFolder = () => {
+  const configured = process.env.CLOUDINARY_FOLDER;
+  return typeof configured === "string" && configured.trim()
+    ? configured.trim()
+    : DEFAULT_CLOUDINARY_FOLDER;
+};
+
+const allowedProductFields = ["name", "category", "subcategory", "image", "images", "mrp", "price", "stock", "description"];
+const SAFE_DATA_IMAGE_REGEX = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i;
+const isValidImageUrl = (url) =>
+  typeof url === "string" &&
+  url.trim().length > 0 &&
+  url.length <= 2048 &&
+  (url.startsWith("https://") || SAFE_DATA_IMAGE_REGEX.test(url));
+
+const isValidNumericField = (val, isInteger = false) => {
+  if (val === null || val === undefined || typeof val === "boolean") return false;
+  if (typeof val === "string" && val.trim() === "") return false;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) return false;
+  if (isInteger && !Number.isInteger(num)) return false;
+  return true;
+};
+
+const validateProduct = (data, partial = false) => {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return "Invalid product data";
+  for (const key of Object.keys(data)) if (!allowedProductFields.includes(key)) return `Unsupported field: ${key}`;
+  const required = ["name", "category", "subcategory", "image", "mrp", "price", "stock"];
+  if (!partial && required.some((key) => data[key] === undefined || data[key] === null || data[key] === "")) return "Required product fields are missing";
+  for (const key of ["name", "category", "subcategory", "image", "description"]) {
+    if (data[key] !== undefined) {
+      if (typeof data[key] !== "string" || data[key].length > (key === "description" ? 5000 : key === "image" ? 2048 : 250)) {
+        return `Invalid ${key}`;
+      }
+      if (key !== "description" && !data[key].trim()) return `Invalid ${key}`;
+    }
+  }
+  if (data.image !== undefined && !isValidImageUrl(data.image)) return "Product image must be HTTPS or a safe raster image data URL";
+  if (data.images !== undefined) {
+    if (!Array.isArray(data.images) || data.images.length > 10 || data.images.some((url) => !isValidImageUrl(url))) {
+      return "Product images must be up to 10 valid HTTPS or safe raster image URLs";
+    }
+  }
+  for (const key of ["mrp", "price", "stock"]) {
+    if (data[key] !== undefined && !isValidNumericField(data[key], key === "stock")) return `Invalid ${key}`;
+  }
+  if (data.price !== undefined && data.mrp !== undefined && Number(data.price) > Number(data.mrp)) return "Price cannot exceed MRP";
+  return null;
+};
+
+// Generate signed Cloudinary upload authorization (admin only)
+router.post("/upload-signature", protect, isAdmin, (req, res) => {
+  const { fileType, fileSize } = req.body || {};
+  if (fileType !== undefined && (typeof fileType !== "string" || !ALLOWED_UPLOAD_MIME_TYPES.has(fileType))) {
+    return res.status(400).json({ message: "Only JPG, PNG, and WebP images are allowed" });
+  }
+  if (fileSize !== undefined && (!Number.isFinite(Number(fileSize)) || Number(fileSize) <= 0 || Number(fileSize) > MAX_UPLOAD_SIZE_BYTES)) {
+    return res.status(400).json({ message: "Image size must be greater than 0 and at most 5 MB" });
+  }
+
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME || process.env.CLOUDINARY_CLOUD;
+  const apiKey = process.env.CLOUDINARY_API_KEY || process.env.CLOUDINARY_KEY;
+  const apiSecret = process.env.CLOUDINARY_API_SECRET || process.env.CLOUDINARY_SECRET;
+  if (!cloudName || !apiKey || !apiSecret) {
+    return res.status(503).json({ message: "Image upload service is not configured on the server" });
+  }
+
+  const cloudinaryFolder = getCloudinaryFolder();
+  const timestamp = Math.floor(Date.now() / 1000);
+  const paramsToSign = {
+    allowed_formats: CLOUDINARY_ALLOWED_FORMATS,
+    folder: cloudinaryFolder,
+    timestamp,
+  };
+  const signaturePayload = Object.keys(paramsToSign)
+    .sort()
+    .map((key) => `${key}=${paramsToSign[key]}`)
+    .join("&");
+  const signature = crypto
+    .createHash("sha1")
+    .update(signaturePayload + apiSecret)
+    .digest("hex");
+
+  return res.json({
+    signature,
+    timestamp,
+    apiKey,
+    cloudName,
+    folder: cloudinaryFolder,
+    allowed_formats: CLOUDINARY_ALLOWED_FORMATS,
+  });
+});
+
+// Add product (admin only)
+router.post("/add", protect, isAdmin, async (req, res) => {
   try {
-    const { name, category, subcategory, image, images, mrp, price, stock, description } = req.body;
-    const product = new Product({ name, category, subcategory, image, images, mrp, price, stock, description });
+    const validationError = validateProduct(req.body);
+    if (validationError) return res.status(400).json({ message: validationError });
+    const sanitized = {
+      name: req.body.name.trim(),
+      category: req.body.category.trim(),
+      subcategory: req.body.subcategory.trim(),
+      image: req.body.image.trim(),
+      images: Array.isArray(req.body.images) ? req.body.images.map((u) => u.trim()) : [],
+      mrp: Number(req.body.mrp),
+      price: Number(req.body.price),
+      stock: Number(req.body.stock),
+      description: typeof req.body.description === "string" ? req.body.description.trim() : "",
+    };
+    const product = new Product(sanitized);
     await product.save();
-    res.json({ message: "Product added", product });
+    res.status(201).json({ message: "Product added", product });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(400).json({ message: "Unable to add product" });
   }
 });
 
 // GET all products
 router.get("/", async (req, res) => {
-  const filter = {};
-  if (req.query.category) filter.category = req.query.category;
-  if (req.query.subcategory) filter.subcategory = req.query.subcategory;
-  const products = await Product.find(filter).sort({ createdAt: -1 });
-  res.json(products);
+  try {
+    const filter = {};
+    if (typeof req.query.category === "string" && req.query.category.trim()) filter.category = req.query.category.trim();
+    if (typeof req.query.subcategory === "string" && req.query.subcategory.trim()) filter.subcategory = req.query.subcategory.trim();
+    const products = await Product.find(filter).sort({ createdAt: -1 });
+    res.json(products);
+  } catch (err) {
+    res.status(500).json({ message: "Failed to load products" });
+  }
 });
 
-
-// 🗑 Delete Product
-router.delete("/:id", async (req, res) => {
+// Delete product (admin only)
+router.delete("/:id", protect, isAdmin, async (req, res) => {
   try {
-    await Product.findByIdAndDelete(req.params.id);
+    const deleted = await Product.findByIdAndDelete(req.params.id);
+    if (!deleted) return res.status(404).json({ message: "Product not found" });
     res.json({ message: "Product deleted" });
   } catch (err) {
-    res.status(500).json({ message: "Error deleting product" });
+    res.status(400).json({ message: "Invalid product ID" });
   }
 });
 
-// ✏ Update Product
-router.put("/:id", async (req, res) => {
+// Update product (admin only; allowlisted fields)
+router.put("/:id", protect, isAdmin, async (req, res) => {
   try {
-    const updated = await Product.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const validationError = validateProduct(req.body, true);
+    if (validationError) return res.status(400).json({ message: validationError });
+    const existing = await Product.findById(req.params.id);
+    if (!existing) return res.status(404).json({ message: "Product not found" });
+    const nextPrice = req.body.price !== undefined ? Number(req.body.price) : existing.price;
+    const nextMrp = req.body.mrp !== undefined ? Number(req.body.mrp) : existing.mrp;
+    if (nextPrice > nextMrp) return res.status(400).json({ message: "Price cannot exceed MRP" });
+
+    const updates = {};
+    for (const key of Object.keys(req.body)) {
+      if (["mrp", "price", "stock"].includes(key)) updates[key] = Number(req.body[key]);
+      else if (key === "images") updates[key] = req.body[key].map((u) => u.trim());
+      else updates[key] = req.body[key].trim();
+    }
+
+    const updated = await Product.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true, runValidators: true });
+    if (!updated) return res.status(404).json({ message: "Product not found" });
     res.json({ message: "Product updated", updated });
   } catch (err) {
-    res.status(500).json({ message: "Error updating product" });
+    res.status(400).json({ message: "Unable to update product" });
   }
 });
+
 // Get single product by ID
 router.get("/:id", async (req, res) => {
   try {
@@ -52,46 +183,27 @@ router.get("/:id", async (req, res) => {
     if (!product) return res.status(404).json({ message: "Product not found" });
     res.json(product);
   } catch (error) {
-    res.status(500).json({ message: "Server error" });
+    res.status(400).json({ message: "Invalid product ID" });
   }
 });
 
-
-// 💬 Submit product review (protected)
+// Submit product review (protected)
 router.post("/:id/reviews", protect, async (req, res) => {
   try {
     const { rating, comment } = req.body;
+    if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5 || typeof comment !== "string" || !comment.trim() || comment.trim().length > 1000) {
+      return res.status(400).json({ message: "Rating must be 1–5 and comment must be 1–1000 characters" });
+    }
     const product = await Product.findById(req.params.id);
-
-    if (!product) {
-      return res.status(404).json({ message: "Product not found" });
-    }
-
-    const alreadyReviewed = product.reviews.find(
-      (r) => r.user.toString() === req.user._id.toString()
-    );
-
-    if (alreadyReviewed) {
-      return res.status(400).json({ message: "Product already reviewed" });
-    }
-
-    const review = {
-      name: req.user.username,
-      rating: Number(rating),
-      comment,
-      user: req.user._id,
-    };
-
-    product.reviews.push(review);
+    if (!product) return res.status(404).json({ message: "Product not found" });
+    const alreadyReviewed = product.reviews.find((r) => r.user.toString() === req.user._id.toString());
+    if (alreadyReviewed) return res.status(400).json({ message: "Product already reviewed" });
+    product.reviews.push({ name: req.user.username, rating: Number(rating), comment: comment.trim(), user: req.user._id });
     product.numReviews = product.reviews.length;
-    product.rating =
-      product.reviews.reduce((acc, item) => item.rating + acc, 0) /
-      product.reviews.length;
-
+    product.rating = product.reviews.reduce((acc, item) => item.rating + acc, 0) / product.reviews.length;
     await product.save();
     res.status(201).json({ message: "Review added", product });
   } catch (err) {
-    console.error("Submit review error:", err);
     res.status(500).json({ message: "Failed to submit review" });
   }
 });
