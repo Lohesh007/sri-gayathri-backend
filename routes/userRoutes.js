@@ -11,8 +11,9 @@ const { getAdminEmails } = require("../config/adminEmails");
 const authenticate = require("../middleware/authMiddleware");
 const loginLimiter = require("../middleware/loginLimiter");
 const rateLimit = require("express-rate-limit");
-const registrationLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 8, standardHeaders: true, legacyHeaders: false, message: { message: "Too many registration attempts. Please try again later." } });
-const passwordResetLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false, message: { message: "Too many password reset requests. Please try again later." } });
+const registrationLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 8, standardHeaders: true, legacyHeaders: false, validate: { trustProxy: false }, message: { message: "Too many registration attempts. Please try again later." } });
+const passwordResetLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false, validate: { trustProxy: false }, message: { message: "Too many password reset requests. Please try again later." } });
+const passwordResetCheckLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, validate: { trustProxy: false }, message: { message: "Too many reset link checks. Please try again later." } });
 
 // Generate JWT
 const generateToken = (id) =>
@@ -63,13 +64,6 @@ router.post("/register", registrationLimiter, async (req, res) => {
   }
 });
 
-// Admin accounts are matched by both email and mobile during verification.
-const ADMIN_LIST = [
-  { email: "loheshwaran311@gmail.com", mobile: "9597580853" },
-  { email: "srigayathri444@gmail.com", mobile: "9842004217" },
-  { email: "gayathrivijaya01@gmail.com", mobile: "9443821417" }
-];
-
 router.get("/verify-email/:token", async (req, res) => {
   try {
     if (typeof req.params.token !== "string" || !/^[a-f0-9]{64}$/i.test(req.params.token)) {
@@ -82,7 +76,7 @@ router.get("/verify-email/:token", async (req, res) => {
       await PendingRegistration.deleteOne({ _id: pending._id });
       return res.send("Account already registered. Please login.");
     }
-    const isAdminUser = ADMIN_LIST.some((adm) => adm.email.toLowerCase() === pending.email && adm.mobile === pending.mobile);
+    const isAdminUser = getAdminEmails().includes(String(pending.email).toLowerCase());
     const user = new User({
       username: pending.username, email: pending.email, mobile: pending.mobile,
       address: pending.address, password: pending.passwordHash, isVerified: true, isAdmin: isAdminUser,
@@ -100,7 +94,7 @@ router.get("/verify-email/:token", async (req, res) => {
 
 router.post("/login", loginLimiter, async (req, res) => {
   try {
-    const { credential, password } = req.body;
+    const { credential, password, rememberMe } = req.body;
     if (typeof credential !== "string" || typeof password !== "string" || !credential.trim() || !password) {
       return res.status(400).json({ message: "Email/mobile and password are required" });
     }
@@ -123,13 +117,17 @@ router.post("/login", loginLimiter, async (req, res) => {
     }
 
     const token = generateToken(user._id);
-
-    res.cookie("token", token, {
+    const persistCookie = rememberMe !== false;
+    const cookieOptions = {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
-    });
+    };
+    if (persistCookie) {
+      cookieOptions.maxAge = 7 * 24 * 60 * 60 * 1000; // 7 days
+    }
+
+    res.cookie("token", token, cookieOptions);
 
     res.json({
       message: "Login successful",
@@ -194,7 +192,7 @@ router.post("/forgot", passwordResetLimiter, async (req, res) => {
 // =====================================================
 // VERIFY RESET TOKEN (Page Load Check)
 // =====================================================
-router.get("/reset/:token", async (req, res) => {
+router.get("/reset/:token", passwordResetCheckLimiter, async (req, res) => {
   try {
     const decoded = jwt.decode(req.params.token);
     if (!decoded || !decoded.id) {

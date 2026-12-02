@@ -484,6 +484,26 @@ describe("Authentication & Account Security", () => {
     const reset2 = await api("POST", `/api/users/reset/${resetToken}`, { body: { password: "AnotherPass@99" } });
     assert.equal(reset2.status, 400);
   });
+
+  test("fix 2: login rememberMe=false sets session cookie without Max-Age while rememberMe=true persists 7 days", async () => {
+    await seedUser({ email: "cookie-pref@example.com", mobile: "9000000084" });
+
+    const sessLogin = await api("POST", "/api/users/login", {
+      body: { credential: "cookie-pref@example.com", password: "Password@123", rememberMe: false },
+    });
+    assert.equal(sessLogin.status, 200);
+    const sessCookie = sessLogin.headers.get("set-cookie") || "";
+    assert.ok(sessCookie.includes("token="));
+    assert.ok(!/Max-Age=/i.test(sessCookie));
+    assert.ok(!/Expires=/i.test(sessCookie));
+
+    const persistLogin = await api("POST", "/api/users/login", {
+      body: { credential: "cookie-pref@example.com", password: "Password@123", rememberMe: true },
+    });
+    assert.equal(persistLogin.status, 200);
+    const persistCookie = persistLogin.headers.get("set-cookie") || "";
+    assert.match(persistCookie, /Max-Age=604800/i);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1118,81 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
       else process.env.STAGING_STRICT_CORS = prevStrictCors;
       if (prevFrontendUrl === undefined) delete process.env.FRONTEND_URL;
       else process.env.FRONTEND_URL = prevFrontendUrl;
+    }
+  });
+
+  test("fix 1: cookie-only mutations enforce Origin/Referer CSRF check while Bearer and GET remain allowed", async () => {
+    const { token: buyerToken } = await seedUser({ email: "csrf-buyer@example.com", mobile: "9000000085" });
+    const p1 = seedProduct({ price: 120, mrp: 150, stock: 5 });
+
+    // Cookie-only POST without Origin/Referer is blocked (403)
+    const noOrigin = await api("POST", "/api/cart/add", {
+      headers: { Cookie: `token=${buyerToken}` },
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(noOrigin.status, 403);
+
+    // Cookie-only POST from disallowed Origin is blocked (403)
+    const evilOrigin = await api("POST", "/api/cart/add", {
+      headers: { Cookie: `token=${buyerToken}`, Origin: "https://evil.example.com" },
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(evilOrigin.status, 403);
+
+    // Cookie-only GET safely succeeds without CSRF rejection
+    const cookieGet = await api("GET", "/api/users/profile", {
+      headers: { Cookie: `token=${buyerToken}` },
+    });
+    assert.equal(cookieGet.status, 200);
+
+    // Cookie-only POST from allowed store Origin succeeds
+    const validCookiePost = await api("POST", "/api/cart/add", {
+      headers: { Cookie: `token=${buyerToken}`, Origin: "https://www.srigayathrireligious.com" },
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(validCookiePost.status, 200);
+
+    // Bearer-authenticated POST succeeds cleanly regardless of cookie
+    const bearerPost = await api("POST", "/api/cart/add", {
+      token: buyerToken,
+      body: { productId: p1._id, quantity: 1 },
+    });
+    assert.equal(bearerPost.status, 200);
+  });
+
+  test("fix 4 & 5: verify-email respects ADMIN_EMAILS consistently and GET /reset/:token enforces rate limit", async () => {
+    const prevAdminEmails = process.env.ADMIN_EMAILS;
+    try {
+      process.env.ADMIN_EMAILS = "consistent-admin@example.com";
+
+      const reg = await api("POST", "/api/users/register", {
+        body: {
+          username: "Consistent Admin",
+          email: "consistent-admin@example.com",
+          mobile: "9000000086",
+          address: "Admin Street, Velankanni",
+          password: "StrongPassword@123",
+        },
+      });
+      assert.equal(reg.status, 200);
+      const verifyMail = sentEmails.find((e) => e.to === "consistent-admin@example.com");
+      const verifyToken = verifyMail.html.match(/verify-email\/([a-f0-9]{64})/)[1];
+
+      const verified = await api("GET", `/api/users/verify-email/${verifyToken}`);
+      assert.equal(verified.status, 200);
+      const createdAdmin = stores.users.find((u) => u.email === "consistent-admin@example.com");
+      assert.equal(createdAdmin.isAdmin, true);
+
+      // GET /api/users/reset/:token returns 429 once limit (20 per 15m) is exceeded
+      let lastStatus = 200;
+      for (let i = 0; i < 21; i++) {
+        const res = await api("GET", "/api/users/reset/invalid-token-probe");
+        lastStatus = res.status;
+      }
+      assert.equal(lastStatus, 429);
+    } finally {
+      if (prevAdminEmails === undefined) delete process.env.ADMIN_EMAILS;
+      else process.env.ADMIN_EMAILS = prevAdminEmails;
     }
   });
 });

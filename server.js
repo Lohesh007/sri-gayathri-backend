@@ -6,6 +6,7 @@ if (process.env.NODE_ENV !== "test") {
   require("dotenv").config();
 }
 const connectDB = require("./config/db");
+const { getAllowedOrigins } = require("./config/corsOrigins");
 
 const REQUIRED_ENV_VARS = [
   "MONGO_URI",
@@ -34,26 +35,6 @@ app.use(helmet({
   contentSecurityPolicy: false, // CSP will be enabled after verifying all third-party script/style requirements.
 }));
 app.use(cookieParser());
-
-const PRODUCTION_ALLOWED_ORIGINS = [
-  "https://sri-gayathri-fancy-religious.netlify.app",
-  "https://www.srigayathrireligious.com",
-  "https://srigayathrireligious.com",
-  "http://localhost:3000",
-];
-
-const getAllowedOrigins = () => {
-  const strictStaging = process.env.STAGING_STRICT_CORS === "true";
-  const allowed = new Set(strictStaging ? [] : PRODUCTION_ALLOWED_ORIGINS);
-  if (process.env.FRONTEND_URL) {
-    try {
-      allowed.add(new URL(process.env.FRONTEND_URL).origin);
-    } catch {
-      console.warn("FRONTEND_URL is not a valid URL; it will not be added to CORS allowlist.");
-    }
-  }
-  return allowed;
-};
 
 app.use(cors({
   origin: (origin, callback) => callback(null, !origin || getAllowedOrigins().has(origin)),
