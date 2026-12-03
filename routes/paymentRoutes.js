@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const mongoose = require("mongoose");
 const Razorpay = require("razorpay");
 const crypto = require("crypto");
 const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => {
@@ -14,12 +15,20 @@ const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => {
 });
 
 const protect = require("../middleware/authMiddleware");
+const isAdmin = require("../middleware/isAdmin");
 const Cart = require("../models/Cart");
 const Order = require("../models/Order");
 const Product = require("../models/Product");
 const User = require("../models/User");
 const sendEmail = require("../utils/sendEmail");
 const { getCustomerOrderReceipt, getAdminNewOrderAlert, getAdminReconciliationAlert } = require("../utils/emailTemplates");
+const {
+  roundInr,
+  getRemainingRefundableInr,
+  upsertRefundRecord,
+  claimWebhookEvent,
+  sendRefundNotifications,
+} = require("../utils/refundHelpers");
 
 const { getAdminEmails } = require("../config/adminEmails");
 
@@ -318,12 +327,234 @@ router.post("/webhook", async (req, res) => {
       } catch (emailBlockErr) {
         console.error("Webhook post-order notification error:", emailBlockErr.message);
       }
+    } else if (event === "refund.created" || event === "refund.processed" || event === "refund.failed") {
+      const refundEntity = req.body?.payload?.refund?.entity;
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      const refundId = refundEntity?.id;
+      const paymentId = refundEntity?.payment_id || paymentEntity?.id;
+      if (!refundEntity || !refundId || !paymentId) {
+        return res.status(200).send("ignored");
+      }
+
+      const order = await Order.findOne({ razorpayPaymentId: paymentId });
+      if (!order) {
+        return res.status(200).send("order not found");
+      }
+
+      if (paymentEntity?.order_id && order.razorpayOrderId && paymentEntity.order_id !== order.razorpayOrderId) {
+        console.warn("Ignored refund webhook due to order_id mismatch for order", order._id.toString());
+        return res.status(200).send("refund payment order mismatch ignored");
+      }
+
+      if (refundEntity.notes?.orderId && String(refundEntity.notes.orderId) !== String(order._id)) {
+        console.warn("Ignored refund webhook due to notes.orderId mismatch for order", order._id.toString());
+        return res.status(200).send("refund order mismatch ignored");
+      }
+
+      const amountPaise = Number(refundEntity.amount);
+      const currency = refundEntity.currency || "INR";
+      if (!Number.isFinite(amountPaise) || amountPaise <= 0 || currency !== "INR" || amountPaise > Math.round(order.totalAmount * 100)) {
+        console.warn("Ignored refund webhook with invalid amount or currency for order", order._id.toString());
+        return res.status(200).send("invalid refund payload ignored");
+      }
+
+      const rawEventHeaderId = typeof req.headers["x-razorpay-event-id"] === "string"
+        ? req.headers["x-razorpay-event-id"].trim()
+        : "";
+      if (rawEventHeaderId) {
+        const headerDup = await claimWebhookEvent(`evt:${rawEventHeaderId}`, {
+          event,
+          refundId,
+          paymentId,
+          orderId: order._id,
+        });
+        if (headerDup.isDuplicate) {
+          return res.status(200).send("already processed");
+        }
+      }
+
+      const stageDup = await claimWebhookEvent(`refund:${event}:${refundId}`, {
+        event,
+        refundId,
+        paymentId,
+        orderId: order._id,
+      });
+      if (stageDup.isDuplicate) {
+        return res.status(200).send("already processed");
+      }
+
+      const targetStatus =
+        event === "refund.processed"
+          ? "processed"
+          : event === "refund.failed"
+            ? "failed"
+            : "processing";
+      const stage =
+        event === "refund.processed"
+          ? "processed"
+          : event === "refund.failed"
+            ? "failed"
+            : "initiated";
+
+      const eventTimestamp = refundEntity.created_at || req.body?.created_at;
+      const eventDate = Number.isFinite(Number(eventTimestamp)) && Number(eventTimestamp) > 0
+        ? new Date(Number(eventTimestamp) * 1000)
+        : new Date();
+
+      const failureReason =
+        targetStatus === "failed"
+          ? [refundEntity.error_code, refundEntity.error_description || refundEntity.status_details?.error_reason]
+              .filter(Boolean)
+              .join(": ") || "Razorpay reported refund failure"
+          : undefined;
+
+      const { record, downgradedOrSkipped } = upsertRefundRecord(order, {
+        refundId,
+        paymentId,
+        amountInr: roundInr(amountPaise / 100),
+        currency,
+        targetStatus,
+        failureReason,
+        eventDate,
+      });
+      await order.save();
+
+      if (!downgradedOrSkipped) {
+        const customer = await User.findById(order.user).select("username email");
+        await sendRefundNotifications({ order, refundRecord: record, stage, customer });
+      }
     }
 
     res.status(200).send("ok");
   } catch (err) {
     console.error("Webhook processing error:", err);
     res.status(500).send("Webhook handler failed");
+  }
+});
+
+// ADMIN INITIATE REFUND FOR A PAID ORDER (FULL OR PARTIAL)
+router.post("/refund/:orderId", protect, isAdmin, async (req, res) => {
+  const { orderId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(String(orderId))) {
+    return res.status(400).json({ message: "Invalid order ID" });
+  }
+
+  const { amount, reason } = req.body || {};
+  let requestedAmountInr = null;
+  if (amount !== undefined && amount !== null && String(amount).trim() !== "") {
+    const parsedAmount = Number(amount);
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return res.status(400).json({ message: "Refund amount must be a positive number" });
+    }
+    requestedAmountInr = roundInr(parsedAmount);
+  }
+
+  if (reason !== undefined && typeof reason !== "string") {
+    return res.status(400).json({ message: "Invalid refund reason" });
+  }
+  const cleanReason = typeof reason === "string" ? reason.trim().slice(0, 250) : "";
+
+  const staleLockCutoff = new Date(Date.now() - 60000);
+  const lockedOrder = await Order.findOneAndUpdate(
+    {
+      _id: orderId,
+      $or: [{ refundInFlight: { $ne: true } }, { refundLockAt: { $lt: staleLockCutoff } }],
+    },
+    { $set: { refundInFlight: true, refundLockAt: new Date() } },
+    { new: true }
+  );
+
+  if (!lockedOrder) {
+    const existing = await Order.findById(orderId);
+    if (!existing) return res.status(404).json({ message: "Order not found" });
+    return res.status(409).json({ message: "A refund request is already in progress for this order" });
+  }
+
+  try {
+    if (lockedOrder.status === "PendingPayment") {
+      return res.status(400).json({ message: "Cannot refund an unpaid order" });
+    }
+    if (!lockedOrder.razorpayPaymentId) {
+      return res.status(400).json({ message: "No Razorpay payment ID recorded for this order" });
+    }
+
+    const remainingRefundable = getRemainingRefundableInr(lockedOrder);
+    if (remainingRefundable <= 0) {
+      return res.status(409).json({ message: "Order has already been fully refunded or has a full refund in progress" });
+    }
+
+    const targetAmountInr = requestedAmountInr !== null ? requestedAmountInr : remainingRefundable;
+    if (targetAmountInr > remainingRefundable) {
+      return res.status(400).json({
+        message: `Refund amount exceeds remaining refundable balance (₹${remainingRefundable})`,
+      });
+    }
+
+    const amountPaise = Math.round(targetAmountInr * 100);
+    if (amountPaise < 100) {
+      return res.status(400).json({ message: "Minimum refund amount is ₹1" });
+    }
+
+    const razorpay = getRazorpayClient();
+    const rzpRefund = await razorpay.payments.refund(lockedOrder.razorpayPaymentId, {
+      amount: amountPaise,
+      notes: {
+        orderId: lockedOrder._id.toString(),
+        reason: cleanReason || "Store refund",
+      },
+    });
+
+    if (!rzpRefund || !rzpRefund.id) {
+      return res.status(502).json({ message: "Razorpay did not return a valid refund reference" });
+    }
+
+    const rawGatewayStatus = String(rzpRefund.status || "pending").toLowerCase();
+    const mappedStatus =
+      rawGatewayStatus === "processed"
+        ? "processed"
+        : rawGatewayStatus === "failed"
+          ? "failed"
+          : "processing";
+
+    const actualAmountInr = rzpRefund.amount ? roundInr(Number(rzpRefund.amount) / 100) : targetAmountInr;
+    const eventDate = Number.isFinite(Number(rzpRefund.created_at)) && Number(rzpRefund.created_at) > 0
+      ? new Date(Number(rzpRefund.created_at) * 1000)
+      : new Date();
+
+    const { record } = upsertRefundRecord(lockedOrder, {
+      refundId: rzpRefund.id,
+      paymentId: rzpRefund.payment_id || lockedOrder.razorpayPaymentId,
+      amountInr: actualAmountInr,
+      currency: rzpRefund.currency || "INR",
+      targetStatus: mappedStatus,
+      reason: cleanReason || undefined,
+      failureReason: rzpRefund.error_description || rzpRefund.error_code,
+      eventDate,
+    });
+
+    lockedOrder.refundInFlight = false;
+    await lockedOrder.save();
+
+    const stage = mappedStatus === "processed" ? "processed" : mappedStatus === "failed" ? "failed" : "initiated";
+    const customer = await User.findById(lockedOrder.user).select("username email");
+    await sendRefundNotifications({ order: lockedOrder, refundRecord: record, stage, customer });
+
+    return res.json({
+      message: "Refund initiated successfully",
+      refund: record,
+      order: lockedOrder,
+    });
+  } catch (err) {
+    console.error("Admin refund initiation error:", err.message || "Refund failed");
+    return res.status(502).json({
+      message: err?.error?.description || "Unable to initiate Razorpay refund",
+    });
+  } finally {
+    try {
+      await Order.updateOne({ _id: orderId }, { $set: { refundInFlight: false } });
+    } catch (unlockErr) {
+      console.error("Failed to release refund lock:", unlockErr.message);
+    }
   }
 });
 
