@@ -6,6 +6,7 @@ const Product = require("../models/Product");
 const authenticate = require("../middleware/authMiddleware");
 const isAdmin = require("../middleware/isAdmin");
 const sendEmail = require("../utils/sendEmail");
+const { sanitizeOrderForCustomer } = require("../utils/refundHelpers");
 const {
   getCustomerOrderReceipt,
   getOrderStatusUpdateEmail,
@@ -269,7 +270,7 @@ router.post("/place", authenticate, async (req, res) => {
 router.get("/", authenticate, async (req, res) => {
   try {
     const orders = await Order.find({ user: req.user._id, status: { $ne: "PendingPayment" } }).sort({ createdAt: -1 });
-    res.json(orders);
+    res.json(orders.map(sanitizeOrderForCustomer));
   } catch (error) {
     res.status(500).json({ message: "Failed to load orders" });
   }
@@ -347,7 +348,7 @@ router.put("/cancel/:id", authenticate, async (req, res) => {
       }
     }
 
-    res.json({ message: "Order cancelled successfully", order });
+    res.json({ message: "Order cancelled successfully", order: sanitizeOrderForCustomer(order) });
 
   } catch (err) {
     res.status(400).json({ message: "Unable to cancel order" });
