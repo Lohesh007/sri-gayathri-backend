@@ -23,11 +23,18 @@ const User = require("../models/User");
 const sendEmail = require("../utils/sendEmail");
 const { getCustomerOrderReceipt, getAdminNewOrderAlert, getAdminReconciliationAlert } = require("../utils/emailTemplates");
 const {
+  REFUND_LEASE_MS,
   roundInr,
+  newLeaseToken,
+  validateWebhookRefundAmount,
+  computeOrderRefundSummary,
   getRemainingRefundableInr,
   upsertRefundRecord,
-  claimWebhookEvent,
+  acquireWebhookEvent,
+  markWebhookEventProcessed,
+  markWebhookEventFailed,
   sendRefundNotifications,
+  reconcileOrderRefundsFromGateway,
 } = require("../utils/refundHelpers");
 
 const { getAdminEmails } = require("../config/adminEmails");
@@ -351,38 +358,6 @@ router.post("/webhook", async (req, res) => {
         return res.status(200).send("refund order mismatch ignored");
       }
 
-      const amountPaise = Number(refundEntity.amount);
-      const currency = refundEntity.currency || "INR";
-      if (!Number.isFinite(amountPaise) || amountPaise <= 0 || currency !== "INR" || amountPaise > Math.round(order.totalAmount * 100)) {
-        console.warn("Ignored refund webhook with invalid amount or currency for order", order._id.toString());
-        return res.status(200).send("invalid refund payload ignored");
-      }
-
-      const rawEventHeaderId = typeof req.headers["x-razorpay-event-id"] === "string"
-        ? req.headers["x-razorpay-event-id"].trim()
-        : "";
-      if (rawEventHeaderId) {
-        const headerDup = await claimWebhookEvent(`evt:${rawEventHeaderId}`, {
-          event,
-          refundId,
-          paymentId,
-          orderId: order._id,
-        });
-        if (headerDup.isDuplicate) {
-          return res.status(200).send("already processed");
-        }
-      }
-
-      const stageDup = await claimWebhookEvent(`refund:${event}:${refundId}`, {
-        event,
-        refundId,
-        paymentId,
-        orderId: order._id,
-      });
-      if (stageDup.isDuplicate) {
-        return res.status(200).send("already processed");
-      }
-
       const targetStatus =
         event === "refund.processed"
           ? "processed"
@@ -396,32 +371,106 @@ router.post("/webhook", async (req, res) => {
             ? "failed"
             : "initiated";
 
-      const eventTimestamp = refundEntity.created_at || req.body?.created_at;
-      const eventDate = Number.isFinite(Number(eventTimestamp)) && Number(eventTimestamp) > 0
-        ? new Date(Number(eventTimestamp) * 1000)
-        : new Date();
+      const amountPaise = Number(refundEntity.amount);
+      const currency = refundEntity.currency || "INR";
+      if (currency !== "INR" || !validateWebhookRefundAmount(order, refundId, amountPaise, targetStatus)) {
+        console.warn("Ignored refund webhook with invalid or excessive amount/currency for order", order._id.toString());
+        return res.status(200).send("invalid refund payload ignored");
+      }
 
-      const failureReason =
-        targetStatus === "failed"
-          ? [refundEntity.error_code, refundEntity.error_description || refundEntity.status_details?.error_reason]
-              .filter(Boolean)
-              .join(": ") || "Razorpay reported refund failure"
-          : undefined;
+      const rawEventHeaderId = typeof req.headers["x-razorpay-event-id"] === "string"
+        ? req.headers["x-razorpay-event-id"].trim()
+        : "";
+      const acquiredLeases = [];
 
-      const { record, downgradedOrSkipped } = upsertRefundRecord(order, {
+      const releaseLeasesAsFailed = async (errMsg) => {
+        for (const lease of [...acquiredLeases].reverse()) {
+          try {
+            await markWebhookEventFailed({ eventId: lease.eventId, leaseToken: lease.leaseToken, errorMessage: errMsg });
+          } catch (markErr) {
+            console.error("Failed to mark webhook failure state:", markErr.message);
+          }
+        }
+      };
+
+      if (rawEventHeaderId) {
+        const headerEventId = `evt:${rawEventHeaderId}`;
+        const headerClaim = await acquireWebhookEvent({
+          eventId: headerEventId,
+          event,
+          refundId,
+          paymentId,
+          orderId: order._id,
+        });
+        if (!headerClaim.acquired) {
+          return res.status(200).send(headerClaim.reason === "already_processed" ? "already processed" : "already processing");
+        }
+        acquiredLeases.push({ eventId: headerEventId, leaseToken: headerClaim.leaseToken });
+      }
+
+      const stageEventId = `refund:${event}:${refundId}`;
+      const stageClaim = await acquireWebhookEvent({
+        eventId: stageEventId,
+        event,
         refundId,
         paymentId,
-        amountInr: roundInr(amountPaise / 100),
-        currency,
-        targetStatus,
-        failureReason,
-        eventDate,
+        orderId: order._id,
       });
-      await order.save();
+      if (!stageClaim.acquired) {
+        if (stageClaim.reason === "already_processed") {
+          for (const lease of acquiredLeases) {
+            await markWebhookEventProcessed({ eventId: lease.eventId, leaseToken: lease.leaseToken, orderId: order._id });
+          }
+          return res.status(200).send("already processed");
+        }
+        await releaseLeasesAsFailed("Concurrent stage processing already active");
+        return res.status(200).send("already processing");
+      }
+      acquiredLeases.push({ eventId: stageEventId, leaseToken: stageClaim.leaseToken });
 
-      if (!downgradedOrSkipped) {
-        const customer = await User.findById(order.user).select("username email");
-        await sendRefundNotifications({ order, refundRecord: record, stage, customer });
+      try {
+        const eventTimestamp = refundEntity.created_at || req.body?.created_at;
+        const eventDate = Number.isFinite(Number(eventTimestamp)) && Number(eventTimestamp) > 0
+          ? new Date(Number(eventTimestamp) * 1000)
+          : new Date();
+
+        const failureReason =
+          targetStatus === "failed"
+            ? [refundEntity.error_code, refundEntity.error_description || refundEntity.status_details?.error_reason]
+                .filter(Boolean)
+                .join(": ") || "Razorpay reported refund failure"
+            : undefined;
+
+        const rzpAttemptId = refundEntity.receipt || refundEntity.notes?.attemptId;
+        if (order.activeRefundAttempt && rzpAttemptId && rzpAttemptId === order.activeRefundAttempt.attemptId) {
+          order.activeRefundAttempt = null;
+        }
+
+        const { record, downgradedOrSkipped } = upsertRefundRecord(order, {
+          refundId,
+          attemptId: rzpAttemptId,
+          paymentId,
+          amountInr: roundInr(amountPaise / 100),
+          currency,
+          targetStatus,
+          reason: refundEntity.notes?.reason,
+          failureReason,
+          eventDate,
+        });
+        await order.save();
+
+        if (!downgradedOrSkipped) {
+          const customer = await User.findById(order.user).select("username email");
+          await sendRefundNotifications({ order, refundRecord: record, stage, customer });
+        }
+
+        for (const lease of acquiredLeases) {
+          await markWebhookEventProcessed({ eventId: lease.eventId, leaseToken: lease.leaseToken, orderId: order._id });
+        }
+      } catch (whProcErr) {
+        await releaseLeasesAsFailed(whProcErr.message);
+        console.error("Refund webhook DB/processing failure:", whProcErr.message);
+        return res.status(500).send("Webhook processing failed");
       }
     }
 
@@ -454,60 +503,179 @@ router.post("/refund/:orderId", protect, isAdmin, async (req, res) => {
   }
   const cleanReason = typeof reason === "string" ? reason.trim().slice(0, 250) : "";
 
-  const staleLockCutoff = new Date(Date.now() - 60000);
+  const now = new Date();
+  const leaseToken = newLeaseToken();
+  const attemptId = `refatt_${crypto.randomBytes(8).toString("hex")}`;
+
+  // Pre-validate order before claiming attempt lock to return accurate 400/404/409 responses cleanly.
+  const precheck = await Order.findById(orderId);
+  if (!precheck) {
+    return res.status(404).json({ message: "Order not found" });
+  }
+  if (precheck.status === "PendingPayment") {
+    return res.status(400).json({ message: "Cannot refund an unpaid order" });
+  }
+  if (!precheck.razorpayPaymentId) {
+    return res.status(400).json({ message: "No Razorpay payment ID recorded for this order" });
+  }
+  if (precheck.activeRefundAttempt) {
+    return res.status(409).json({
+      code: "REFUND_RECONCILIATION_REQUIRED",
+      message: "A refund attempt is already in progress or has an uncertain outcome. Run Reconcile Refund before retrying.",
+      order: precheck,
+    });
+  }
+
+  const remainingRefundable = getRemainingRefundableInr(precheck);
+  if (remainingRefundable <= 0) {
+    return res.status(409).json({ message: "Order has already been fully refunded or has a full refund in progress" });
+  }
+
+  const targetAmountInr = requestedAmountInr !== null ? requestedAmountInr : remainingRefundable;
+  if (targetAmountInr > remainingRefundable) {
+    return res.status(400).json({
+      message: `Refund amount exceeds remaining refundable balance (₹${remainingRefundable})`,
+    });
+  }
+
+  const amountPaise = Math.round(targetAmountInr * 100);
+  if (amountPaise < 100) {
+    return res.status(400).json({ message: "Minimum refund amount is ₹1" });
+  }
+
+  // Atomically claim exclusive refund attempt lock (never silently overrides unresolved/crashed attempts).
   const lockedOrder = await Order.findOneAndUpdate(
     {
       _id: orderId,
-      $or: [{ refundInFlight: { $ne: true } }, { refundLockAt: { $lt: staleLockCutoff } }],
+      $or: [{ activeRefundAttempt: null }, { activeRefundAttempt: { $exists: false } }],
     },
-    { $set: { refundInFlight: true, refundLockAt: new Date() } },
+    {
+      $set: {
+        activeRefundAttempt: {
+          attemptId,
+          amount: targetAmountInr,
+          reason: cleanReason || undefined,
+          status: "in_progress",
+          leaseToken,
+          startedAt: now,
+          heartbeatAt: now,
+          leaseExpiresAt: new Date(now.getTime() + REFUND_LEASE_MS),
+        },
+      },
+    },
     { new: true }
   );
 
   if (!lockedOrder) {
-    const existing = await Order.findById(orderId);
-    if (!existing) return res.status(404).json({ message: "Order not found" });
-    return res.status(409).json({ message: "A refund request is already in progress for this order" });
+    const latest = await Order.findById(orderId);
+    return res.status(409).json({
+      code: "REFUND_RECONCILIATION_REQUIRED",
+      message: "A refund attempt is already in progress or requires reconciliation before retrying.",
+      order: latest,
+    });
   }
 
+  // Re-check remaining refundable balance inside lock in case a webhook landed right before lock acquisition.
+  const lockedRemaining = getRemainingRefundableInr(lockedOrder);
+  if (targetAmountInr > lockedRemaining) {
+    await Order.updateOne(
+      { _id: orderId, "activeRefundAttempt.leaseToken": leaseToken },
+      { $set: { activeRefundAttempt: null } }
+    );
+    return res.status(409).json({
+      message: `Refund amount exceeds remaining refundable balance (₹${lockedRemaining})`,
+    });
+  }
+
+  let heartbeatTimer = setInterval(() => {
+    const beat = new Date();
+    Order.updateOne(
+      { _id: orderId, "activeRefundAttempt.leaseToken": leaseToken, "activeRefundAttempt.status": "in_progress" },
+      {
+        $set: {
+          "activeRefundAttempt.heartbeatAt": beat,
+          "activeRefundAttempt.leaseExpiresAt": new Date(beat.getTime() + REFUND_LEASE_MS),
+        },
+      }
+    ).catch((hbErr) => console.error("Refund heartbeat update failed:", hbErr.message));
+  }, 15000);
+  if (typeof heartbeatTimer.unref === "function") heartbeatTimer.unref();
+
+  let rzpRefund = null;
   try {
-    if (lockedOrder.status === "PendingPayment") {
-      return res.status(400).json({ message: "Cannot refund an unpaid order" });
-    }
-    if (!lockedOrder.razorpayPaymentId) {
-      return res.status(400).json({ message: "No Razorpay payment ID recorded for this order" });
-    }
-
-    const remainingRefundable = getRemainingRefundableInr(lockedOrder);
-    if (remainingRefundable <= 0) {
-      return res.status(409).json({ message: "Order has already been fully refunded or has a full refund in progress" });
-    }
-
-    const targetAmountInr = requestedAmountInr !== null ? requestedAmountInr : remainingRefundable;
-    if (targetAmountInr > remainingRefundable) {
-      return res.status(400).json({
-        message: `Refund amount exceeds remaining refundable balance (₹${remainingRefundable})`,
-      });
-    }
-
-    const amountPaise = Math.round(targetAmountInr * 100);
-    if (amountPaise < 100) {
-      return res.status(400).json({ message: "Minimum refund amount is ₹1" });
-    }
-
     const razorpay = getRazorpayClient();
-    const rzpRefund = await razorpay.payments.refund(lockedOrder.razorpayPaymentId, {
+    rzpRefund = await razorpay.payments.refund(lockedOrder.razorpayPaymentId, {
       amount: amountPaise,
+      receipt: attemptId,
       notes: {
         orderId: lockedOrder._id.toString(),
+        attemptId,
         reason: cleanReason || "Store refund",
       },
     });
+  } catch (gatewayErr) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
 
-    if (!rzpRefund || !rzpRefund.id) {
-      return res.status(502).json({ message: "Razorpay did not return a valid refund reference" });
+    const statusCode = Number(gatewayErr?.statusCode);
+    const errMsg = gatewayErr?.error?.description || gatewayErr?.message || "Gateway error";
+
+    // Definite pre-creation 4xx rejection from Razorpay: safe to release attempt lock cleanly.
+    if (Number.isFinite(statusCode) && statusCode >= 400 && statusCode < 500) {
+      await Order.updateOne(
+        { _id: orderId, "activeRefundAttempt.leaseToken": leaseToken },
+        { $set: { activeRefundAttempt: null } }
+      );
+      return res.status(400).json({ message: gatewayErr?.error?.description || "Unable to initiate Razorpay refund" });
     }
 
+    // Network timeout, 5xx, or socket error: refund may have been created on Razorpay.
+    // Preserve uncertain state and require reconciliation instead of blindly creating a second refund.
+    console.error("Razorpay refund uncertain outcome:", errMsg);
+    await Order.updateOne(
+      { _id: orderId, "activeRefundAttempt.leaseToken": leaseToken },
+      {
+        $set: {
+          "activeRefundAttempt.status": "uncertain",
+          "activeRefundAttempt.errorMessage": "Refund outcome uncertain after gateway timeout/error; reconcile with Razorpay before retrying.",
+          refundNotificationNeedsAttention: true,
+        },
+      }
+    );
+    const updated = await Order.findById(orderId);
+    return res.status(504).json({
+      code: "REFUND_OUTCOME_UNCERTAIN",
+      needsReconciliation: true,
+      attemptId,
+      message: "Razorpay refund outcome is uncertain due to a timeout or gateway error. Reconcile before retrying.",
+      order: updated,
+    });
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+  }
+
+  if (!rzpRefund || !rzpRefund.id) {
+    await Order.updateOne(
+      { _id: orderId, "activeRefundAttempt.leaseToken": leaseToken },
+      {
+        $set: {
+          "activeRefundAttempt.status": "uncertain",
+          "activeRefundAttempt.errorMessage": "Razorpay returned an incomplete refund response; reconcile with Razorpay.",
+          refundNotificationNeedsAttention: true,
+        },
+      }
+    );
+    const updated = await Order.findById(orderId);
+    return res.status(502).json({
+      code: "REFUND_OUTCOME_UNCERTAIN",
+      needsReconciliation: true,
+      attemptId,
+      message: "Razorpay did not return a complete refund reference. Reconcile before retrying.",
+      order: updated,
+    });
+  }
+
+  try {
     const rawGatewayStatus = String(rzpRefund.status || "pending").toLowerCase();
     const mappedStatus =
       rawGatewayStatus === "processed"
@@ -523,6 +691,7 @@ router.post("/refund/:orderId", protect, isAdmin, async (req, res) => {
 
     const { record } = upsertRefundRecord(lockedOrder, {
       refundId: rzpRefund.id,
+      attemptId,
       paymentId: rzpRefund.payment_id || lockedOrder.razorpayPaymentId,
       amountInr: actualAmountInr,
       currency: rzpRefund.currency || "INR",
@@ -532,7 +701,8 @@ router.post("/refund/:orderId", protect, isAdmin, async (req, res) => {
       eventDate,
     });
 
-    lockedOrder.refundInFlight = false;
+    lockedOrder.activeRefundAttempt = null;
+    computeOrderRefundSummary(lockedOrder);
     await lockedOrder.save();
 
     const stage = mappedStatus === "processed" ? "processed" : mappedStatus === "failed" ? "failed" : "initiated";
@@ -544,18 +714,129 @@ router.post("/refund/:orderId", protect, isAdmin, async (req, res) => {
       refund: record,
       order: lockedOrder,
     });
-  } catch (err) {
-    console.error("Admin refund initiation error:", err.message || "Refund failed");
-    return res.status(502).json({
-      message: err?.error?.description || "Unable to initiate Razorpay refund",
-    });
-  } finally {
+  } catch (saveErr) {
+    // Razorpay succeeded (rzpRefund.id exists), but DB save failed: preserve uncertain attempt instead of deleting it!
+    console.error("Failed persisting created Razorpay refund:", rzpRefund.id, saveErr.message);
     try {
-      await Order.updateOne({ _id: orderId }, { $set: { refundInFlight: false } });
-    } catch (unlockErr) {
-      console.error("Failed to release refund lock:", unlockErr.message);
+      await Order.updateOne(
+        { _id: orderId, "activeRefundAttempt.leaseToken": leaseToken },
+        {
+          $set: {
+            "activeRefundAttempt.status": "uncertain",
+            "activeRefundAttempt.errorMessage": `Razorpay refund ${rzpRefund.id} was created, but local save failed; run reconciliation.`,
+            refundNotificationNeedsAttention: true,
+          },
+        }
+      );
+    } catch (markErr) {
+      console.error("Failed marking uncertain refund save state:", markErr.message);
     }
+    return res.status(500).json({
+      code: "REFUND_OUTCOME_UNCERTAIN",
+      needsReconciliation: true,
+      attemptId,
+      message: "Refund was created in Razorpay, but saving order state failed. Run Reconcile Refund to sync.",
+    });
   }
+});
+
+// ADMIN RECONCILE REFUND STATE WITH RAZORPAY (SAFE RECOVERY AFTER TIMEOUT OR CRASH)
+router.post("/refund/:orderId/reconcile", protect, isAdmin, async (req, res) => {
+  const { orderId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(String(orderId))) {
+    return res.status(400).json({ message: "Invalid order ID" });
+  }
+
+  const order = await Order.findById(orderId);
+  if (!order) return res.status(404).json({ message: "Order not found" });
+  if (!order.razorpayPaymentId) {
+    return res.status(400).json({ message: "No Razorpay payment ID recorded for this order" });
+  }
+
+  const attempt = order.activeRefundAttempt;
+  if (
+    attempt?.status === "in_progress" &&
+    attempt.leaseExpiresAt &&
+    new Date(attempt.leaseExpiresAt) > new Date()
+  ) {
+    return res.status(409).json({
+      message: "Refund request is actively running; wait for completion before reconciling.",
+      order,
+    });
+  }
+
+  try {
+    const customer = await User.findById(order.user).select("username email");
+    const result = await reconcileOrderRefundsFromGateway({
+      order,
+      razorpay: getRazorpayClient(),
+      customer,
+    });
+
+    return res.json({
+      message: result.matchedAttempt
+        ? `Recovered Razorpay refund ${result.matchedAttemptRefundId} cleanly.`
+        : result.clearedStaleAttempt
+          ? "Verified with Razorpay that no refund was created for the interrupted attempt; lock cleared."
+          : "Refund records synchronized with Razorpay.",
+      ...result,
+    });
+  } catch (err) {
+    console.error("Refund reconciliation error:", err.message);
+    return res.status(502).json({
+      message: "Unable to reconcile refunds with Razorpay right now. Try again shortly.",
+    });
+  }
+});
+
+// ADMIN RETRY FAILED / UNSENT REFUND EMAIL NOTIFICATIONS
+router.post("/refund/:orderId/retry-notification", protect, isAdmin, async (req, res) => {
+  const { orderId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(String(orderId))) {
+    return res.status(400).json({ message: "Invalid order ID" });
+  }
+
+  const order = await Order.findById(orderId);
+  if (!order) return res.status(404).json({ message: "Order not found" });
+  if (!Array.isArray(order.refunds) || order.refunds.length === 0) {
+    return res.status(400).json({ message: "No refunds recorded for this order" });
+  }
+
+  const { refundId, stage } = req.body || {};
+  const targets = refundId
+    ? order.refunds.filter((r) => r.refundId === refundId)
+    : [order.refunds[order.refunds.length - 1]];
+
+  if (targets.length === 0) {
+    return res.status(404).json({ message: "Refund record not found on order" });
+  }
+
+  const customer = await User.findById(order.user).select("username email");
+  const results = [];
+
+  for (const record of targets) {
+    const targetStage =
+      stage ||
+      (record.status === "processed"
+        ? "processed"
+        : record.status === "failed"
+          ? "failed"
+          : "initiated");
+
+    const outcome = await sendRefundNotifications({
+      order,
+      refundRecord: record,
+      stage: targetStage,
+      customer,
+    });
+    results.push({ refundId: record.refundId, stage: targetStage, ...outcome });
+  }
+
+  return res.json({
+    message: "Notification retry completed",
+    results,
+    order,
+  });
 });
 
 router.setRazorpayClient = (client) => {

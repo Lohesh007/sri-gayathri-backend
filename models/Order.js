@@ -1,8 +1,25 @@
 const mongoose = require("mongoose");
 
+const notificationStateSchema = new mongoose.Schema(
+  {
+    status: {
+      type: String,
+      enum: ["not_sent", "sending", "sent", "failed"],
+      default: "not_sent",
+    },
+    attempts: { type: Number, default: 0 },
+    lastAttemptAt: { type: Date },
+    sentAt: { type: Date },
+    lastError: { type: String },
+    deliveredRecipients: { type: [String], default: [] },
+  },
+  { _id: false }
+);
+
 const refundRecordSchema = new mongoose.Schema(
   {
     refundId: { type: String, required: true },
+    attemptId: { type: String },
     paymentId: { type: String },
     amount: { type: Number, required: true },
     currency: { type: String, default: "INR" },
@@ -19,6 +36,30 @@ const refundRecordSchema = new mongoose.Schema(
     initiatedEmailSentAt: { type: Date },
     processedEmailSentAt: { type: Date },
     failedAdminEmailSentAt: { type: Date },
+    notifications: {
+      initiated: { type: notificationStateSchema, default: () => ({ status: "not_sent", attempts: 0 }) },
+      processed: { type: notificationStateSchema, default: () => ({ status: "not_sent", attempts: 0 }) },
+      failedAdmin: { type: notificationStateSchema, default: () => ({ status: "not_sent", attempts: 0, deliveredRecipients: [] }) },
+    },
+  },
+  { _id: false }
+);
+
+const activeRefundAttemptSchema = new mongoose.Schema(
+  {
+    attemptId: { type: String, required: true },
+    amount: { type: Number, required: true },
+    reason: { type: String },
+    status: {
+      type: String,
+      enum: ["in_progress", "uncertain"],
+      default: "in_progress",
+    },
+    leaseToken: { type: String, required: true },
+    startedAt: { type: Date, default: Date.now },
+    heartbeatAt: { type: Date, default: Date.now },
+    leaseExpiresAt: { type: Date },
+    errorMessage: { type: String },
   },
   { _id: false }
 );
@@ -65,8 +106,7 @@ const orderSchema = new mongoose.Schema({
   refundFailedAt: { type: Date },
   refundFailureReason: { type: String },
   refundNotificationNeedsAttention: { type: Boolean, default: false },
-  refundInFlight: { type: Boolean, default: false },
-  refundLockAt: { type: Date },
+  activeRefundAttempt: { type: activeRefundAttemptSchema, default: null },
   refunds: { type: [refundRecordSchema], default: [] },
 
   createdAt: { type: Date, default: Date.now },

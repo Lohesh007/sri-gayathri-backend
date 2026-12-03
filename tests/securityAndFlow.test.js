@@ -44,9 +44,12 @@ const stores = {
 
 const sentEmails = [];
 let emailShouldFail = false;
+let emailDelayMs = 0;
 let mockRazorpayOrderCounter = 1;
 let mockRazorpayRefundCounter = 1;
 let mockRefundImpl = null;
+let mockFetchMultipleRefundImpl = null;
+let mockOrderSaveFailOnce = false;
 
 const newOid = () => new mongoose.Types.ObjectId();
 function clone(v) {
@@ -70,12 +73,18 @@ function matchesQuery(doc, query = {}) {
       : doc[key];
     const norm = (x) => (x instanceof mongoose.Types.ObjectId ? x.toString() : x);
     if (cond && typeof cond === "object" && !(cond instanceof Date) && !(cond instanceof mongoose.Types.ObjectId)) {
+      if ("$exists" in cond) {
+        const present = val !== undefined;
+        if (cond.$exists ? !present : present) return false;
+      }
       if ("$ne" in cond && norm(val) === norm(cond.$ne)) return false;
       if ("$gt" in cond && !(val != null && new Date(val) > new Date(cond.$gt))) return false;
       if ("$lt" in cond && !(val != null && new Date(val) < new Date(cond.$lt))) return false;
       if ("$gte" in cond && !(Number(val) >= Number(cond.$gte))) return false;
       if ("$in" in cond && !cond.$in.map(norm).includes(norm(val))) return false;
       if ("$nin" in cond && cond.$nin.map(norm).includes(norm(val))) return false;
+    } else if (cond === null) {
+      if (val !== null && val !== undefined) return false;
     } else {
       if (norm(val) !== norm(cond)) return false;
     }
@@ -152,6 +161,10 @@ function wrapDoc(raw, storeName) {
   if (storeName === "carts") attachCartHelpers(doc);
 
   doc.save = async function () {
+    if (storeName === "orders" && mockOrderSaveFailOnce) {
+      mockOrderSaveFailOnce = false;
+      throw new Error("Simulated MongoDB write failure on order.save");
+    }
     if (storeName === "users" && !doc.passwordHashIsPreHashed && doc.password && !doc.password.startsWith("$2")) {
       doc.password = await bcrypt.hash(doc.password, 10);
     }
@@ -311,9 +324,23 @@ function installModelMocks(Model, storeName, defaultsFn = () => ({})) {
   };
 }
 
+function setNestedPath(target, dottedKey, value) {
+  const parts = dottedKey.split(".");
+  let cur = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const part = parts[i];
+    if (cur[part] == null || typeof cur[part] !== "object") cur[part] = {};
+    cur = cur[part];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
 function applyUpdate(target, update) {
   if (update.$set) {
-    for (const [k, v] of Object.entries(update.$set)) target[k] = clone(v);
+    for (const [k, v] of Object.entries(update.$set)) {
+      if (k.includes(".")) setNestedPath(target, k, clone(v));
+      else target[k] = clone(v);
+    }
   }
   if (update.$inc) {
     for (const [k, v] of Object.entries(update.$inc)) target[k] = (target[k] || 0) + v;
@@ -329,11 +356,12 @@ before(async () => {
   installModelMocks(PendingRegistration, "pending");
   installModelMocks(Product, "products", () => ({ images: [], reviews: [], rating: 0, numReviews: 0 }));
   installModelMocks(Cart, "carts", () => ({ items: [] }));
-  installModelMocks(Order, "orders", () => ({ status: "Pending", refundStatus: "none", refundAmount: 0, refunds: [], createdAt: new Date() }));
-  installModelMocks(WebhookEvent, "webhookEvents", () => ({ processedAt: new Date() }));
+  installModelMocks(Order, "orders", () => ({ status: "Pending", refundStatus: "none", refundAmount: 0, activeRefundAttempt: null, refunds: [], createdAt: new Date() }));
+  installModelMocks(WebhookEvent, "webhookEvents", () => ({ status: "received", attempts: 0, processedAt: new Date() }));
 
   origAxiosPost = axios.post;
   axios.post = async (url, data) => {
+    if (emailDelayMs > 0) await new Promise((r) => setTimeout(r, emailDelayMs));
     if (emailShouldFail) throw new Error("Mock SMTP outage");
     sentEmails.push({ url, to: data.to, subject: data.subject, html: data.html });
     return { status: 200, data: { message: "Mock email sent" } };
@@ -357,9 +385,14 @@ before(async () => {
           currency: "INR",
           payment_id: paymentId,
           status: "pending",
+          receipt: opts.receipt || null,
           notes: opts.notes || {},
           created_at: Math.floor(Date.now() / 1000),
         };
+      },
+      fetchMultipleRefund: async (paymentId, opts = {}) => {
+        if (mockFetchMultipleRefundImpl) return mockFetchMultipleRefundImpl(paymentId, opts);
+        return { entity: "collection", count: 0, items: [] };
       },
     },
   });
@@ -384,7 +417,10 @@ beforeEach(() => {
   stores.webhookEvents = [];
   sentEmails.length = 0;
   emailShouldFail = false;
+  emailDelayMs = 0;
   mockRefundImpl = null;
+  mockFetchMultipleRefundImpl = null;
+  mockOrderSaveFailOnce = false;
 });
 
 async function api(method, path, { body, token, headers = {}, rawBody } = {}) {
@@ -1635,5 +1671,252 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
     assert.equal(overRes.status, 200);
     assert.equal(overRes.text, "invalid refund payload ignored");
     assert.equal(stores.orders[0].refundStatus, "none");
+  });
+
+  test("webhook DB failure marks event failed and allows safe retry without duplicate refund records", async () => {
+    const { user, payId } = await createPaidOrder({ email: "whretry@example.com", totalPrice: 450 });
+
+    const createdRaw = JSON.stringify({
+      event: "refund.created",
+      payload: {
+        refund: { entity: { id: "rfnd_retry_wh_1", payment_id: payId, amount: 45000, currency: "INR", status: "pending" } },
+      },
+    });
+
+    // Simulate transient DB write failure during webhook processing
+    mockOrderSaveFailOnce = true;
+    const failRes = await api("POST", "/api/payment/webhook", {
+      rawBody: createdRaw,
+      headers: { "x-razorpay-signature": signWebhook(createdRaw), "x-razorpay-event-id": "evt_fail_retry_1" },
+    });
+    assert.equal(failRes.status, 500);
+    assert.equal(stores.orders[0].refundStatus, "none");
+    assert.equal(sentEmails.length, 0);
+
+    const failedEvt = stores.webhookEvents.find((w) => w.eventId === "evt:evt_fail_retry_1");
+    assert.equal(failedEvt.status, "failed");
+    assert.equal(failedEvt.attempts, 1);
+
+    // Subsequent retry succeeds cleanly, updates order once, marks processed, and sends 1 email
+    const retryRes = await api("POST", "/api/payment/webhook", {
+      rawBody: createdRaw,
+      headers: { "x-razorpay-signature": signWebhook(createdRaw), "x-razorpay-event-id": "evt_fail_retry_1" },
+    });
+    assert.equal(retryRes.status, 200);
+    assert.equal(stores.orders[0].refundStatus, "processing");
+    assert.equal(stores.orders[0].refunds.length, 1);
+
+    const processedEvt = stores.webhookEvents.find((w) => w.eventId === "evt:evt_fail_retry_1");
+    assert.equal(processedEvt.status, "processed");
+    assert.equal(processedEvt.attempts, 2);
+    assert.equal(sentEmails.filter((e) => e.to === user.email).length, 1);
+  });
+
+  test("email provider failure keeps notification retryable without false sent state, and retry never duplicates", async () => {
+    const { user, order } = await createPaidOrder({ email: "emailretry@example.com", totalPrice: 500 });
+    const { token: adminToken } = await seedUser({ email: "emailretryadm@example.com", mobile: "9000000111", isAdmin: true });
+
+    emailShouldFail = true;
+    const refundRes = await api("POST", `/api/payment/refund/${order._id}`, {
+      token: adminToken,
+      body: { amount: 500 },
+    });
+    assert.equal(refundRes.status, 200);
+    assert.equal(stores.orders[0].refundStatus, "processing");
+    assert.equal(stores.orders[0].refunds[0].notifications.initiated.status, "failed");
+    assert.equal(stores.orders[0].refunds[0].notifications.initiated.sentAt, undefined);
+    assert.equal(stores.orders[0].refunds[0].initiatedEmailSentAt, undefined);
+    assert.equal(sentEmails.length, 0);
+
+    // Recover email provider and retry notification safely
+    emailShouldFail = false;
+    const retry1 = await api("POST", `/api/payment/refund/${order._id}/retry-notification`, {
+      token: adminToken,
+      body: { refundId: refundRes.json.refund.refundId, stage: "initiated" },
+    });
+    assert.equal(retry1.status, 200);
+    assert.equal(retry1.json.results[0].status, "sent");
+    assert.equal(stores.orders[0].refunds[0].notifications.initiated.status, "sent");
+    assert.ok(stores.orders[0].refunds[0].notifications.initiated.sentAt);
+    assert.equal(sentEmails.filter((e) => e.to === user.email).length, 1);
+
+    // Calling retry again must NOT duplicate already-sent email
+    const retry2 = await api("POST", `/api/payment/refund/${order._id}/retry-notification`, {
+      token: adminToken,
+      body: { refundId: refundRes.json.refund.refundId, stage: "initiated" },
+    });
+    assert.equal(retry2.status, 200);
+    assert.equal(retry2.json.results[0].status, "already_sent");
+    assert.equal(sentEmails.filter((e) => e.to === user.email).length, 1);
+  });
+
+  test("concurrent duplicate refund webhooks serialize safely and never emit duplicate emails or records", async () => {
+    const { user, payId } = await createPaidOrder({ email: "concwh@example.com", totalPrice: 600 });
+    emailDelayMs = 25;
+
+    const payloadA = JSON.stringify({
+      event: "refund.processed",
+      payload: {
+        refund: { entity: { id: "rfnd_conc_1", payment_id: payId, amount: 60000, currency: "INR", status: "processed" } },
+      },
+    });
+    const payloadB = JSON.stringify({
+      event: "refund.processed",
+      payload: {
+        refund: { entity: { id: "rfnd_conc_1", payment_id: payId, amount: 60000, currency: "INR", status: "processed" } },
+      },
+    });
+
+    const [rA, rB] = await Promise.all([
+      api("POST", "/api/payment/webhook", {
+        rawBody: payloadA,
+        headers: { "x-razorpay-signature": signWebhook(payloadA), "x-razorpay-event-id": "evt_conc_a" },
+      }),
+      api("POST", "/api/payment/webhook", {
+        rawBody: payloadB,
+        headers: { "x-razorpay-signature": signWebhook(payloadB), "x-razorpay-event-id": "evt_conc_b" },
+      }),
+    ]);
+
+    assert.equal(rA.status, 200);
+    assert.equal(rB.status, 200);
+    assert.equal(stores.orders[0].refundStatus, "processed");
+    assert.equal(stores.orders[0].refunds.length, 1);
+    assert.equal(sentEmails.filter((e) => e.to === user.email).length, 1);
+  });
+
+  test("uncertain Razorpay timeout prevents blind duplicate refund and recovers safely via reconciliation", async () => {
+    const { user, order, payId } = await createPaidOrder({ email: "reconcile@example.com", totalPrice: 500 });
+    const { token: adminToken } = await seedUser({ email: "recadm@example.com", mobile: "9000000112", isAdmin: true });
+
+    let refundCalls = 0;
+    let capturedReceipt = null;
+    mockRefundImpl = async (paymentId, opts) => {
+      refundCalls++;
+      capturedReceipt = opts.receipt;
+      // Simulate gateway created refund but HTTP timed out before returning to backend
+      throw new Error("ETIMEDOUT awaiting Razorpay refund response");
+    };
+
+    const timedOut = await api("POST", `/api/payment/refund/${order._id}`, {
+      token: adminToken,
+      body: { amount: 500, reason: "Timeout check" },
+    });
+    assert.equal(timedOut.status, 504);
+    assert.equal(timedOut.json.code, "REFUND_OUTCOME_UNCERTAIN");
+    assert.equal(stores.orders[0].activeRefundAttempt.status, "uncertain");
+    assert.equal(refundCalls, 1);
+
+    // Blind retry by admin MUST be blocked without calling Razorpay a second time
+    const blindRetry = await api("POST", `/api/payment/refund/${order._id}`, {
+      token: adminToken,
+      body: { amount: 500 },
+    });
+    assert.equal(blindRetry.status, 409);
+    assert.equal(blindRetry.json.code, "REFUND_RECONCILIATION_REQUIRED");
+    assert.equal(refundCalls, 1);
+
+    // Reconcile queries Razorpay fetchMultipleRefund and recovers the created refund without issuing a second one
+    mockFetchMultipleRefundImpl = async () => ({
+      entity: "collection",
+      count: 1,
+      items: [
+        {
+          id: "rfnd_recovered_timeout_1",
+          amount: 50000,
+          currency: "INR",
+          payment_id: payId,
+          status: "pending",
+          receipt: capturedReceipt,
+          notes: { attemptId: capturedReceipt, orderId: order._id.toString() },
+          created_at: Math.floor(Date.now() / 1000),
+        },
+      ],
+    });
+
+    const recRes = await api("POST", `/api/payment/refund/${order._id}/reconcile`, { token: adminToken });
+    assert.equal(recRes.status, 200);
+    assert.equal(recRes.json.matchedAttempt, true);
+    assert.equal(recRes.json.matchedAttemptRefundId, "rfnd_recovered_timeout_1");
+    assert.equal(stores.orders[0].activeRefundAttempt, null);
+    assert.equal(stores.orders[0].refundStatus, "processing");
+    assert.equal(stores.orders[0].refundAmount, 500);
+    assert.equal(sentEmails.filter((e) => e.to === user.email && e.subject === "Refund Initiated – Sri Gayathri Religious").length, 1);
+    assert.equal(refundCalls, 1);
+  });
+
+  test("DB save failure after Razorpay creation locks attempt as uncertain, while failed refunds never count toward refunded total or cumulative webhook cap", async () => {
+    const { order, payId } = await createPaidOrder({ email: "capcheck@example.com", totalPrice: 500 });
+    const { token: adminToken } = await seedUser({ email: "capadm@example.com", mobile: "9000000113", isAdmin: true });
+
+    // 1. Simulate Razorpay failure webhook for ₹500 -> refundAmount must stay 0 (not counted as refunded)
+    const failWhRaw = JSON.stringify({
+      event: "refund.failed",
+      payload: {
+        refund: { entity: { id: "rfnd_fail_zero", payment_id: payId, amount: 50000, currency: "INR", status: "failed", error_code: "GATEWAY_ERROR" } },
+      },
+    });
+    await api("POST", "/api/payment/webhook", {
+      rawBody: failWhRaw,
+      headers: { "x-razorpay-signature": signWebhook(failWhRaw) },
+    });
+    assert.equal(stores.orders[0].refundStatus, "failed");
+    assert.equal(stores.orders[0].refundAmount, 0);
+
+    // 2. Cumulative partial refund webhooks exceeding order total (300 + 250 > 500) must reject the excessive second refund
+    const part1Raw = JSON.stringify({
+      event: "refund.processed",
+      payload: {
+        refund: { entity: { id: "rfnd_part_ok", payment_id: payId, amount: 30000, currency: "INR", status: "processed" } },
+      },
+    });
+    const part2ExcessiveRaw = JSON.stringify({
+      event: "refund.created",
+      payload: {
+        refund: { entity: { id: "rfnd_part_over", payment_id: payId, amount: 25000, currency: "INR", status: "pending" } },
+      },
+    });
+    await api("POST", "/api/payment/webhook", {
+      rawBody: part1Raw,
+      headers: { "x-razorpay-signature": signWebhook(part1Raw) },
+    });
+    const overPartRes = await api("POST", "/api/payment/webhook", {
+      rawBody: part2ExcessiveRaw,
+      headers: { "x-razorpay-signature": signWebhook(part2ExcessiveRaw) },
+    });
+    assert.equal(overPartRes.status, 200);
+    assert.equal(overPartRes.text, "invalid refund payload ignored");
+    assert.equal(stores.orders[0].refundAmount, 300);
+
+    // 3. DB save failure right after Razorpay creates remaining ₹200 refund locks as uncertain instead of allowing double refund
+    let createdOnGateway = null;
+    mockRefundImpl = async (paymentId, opts) => {
+      createdOnGateway = {
+        id: "rfnd_save_fail_rec",
+        amount: opts.amount,
+        currency: "INR",
+        payment_id: paymentId,
+        status: "pending",
+        receipt: opts.receipt,
+        notes: opts.notes,
+        created_at: Math.floor(Date.now() / 1000),
+      };
+      mockOrderSaveFailOnce = true;
+      return createdOnGateway;
+    };
+
+    const dbFailRes = await api("POST", `/api/payment/refund/${order._id}`, {
+      token: adminToken,
+      body: { amount: 200 },
+    });
+    assert.equal(dbFailRes.status, 500);
+    assert.equal(dbFailRes.json.code, "REFUND_OUTCOME_UNCERTAIN");
+    assert.equal(stores.orders[0].activeRefundAttempt.status, "uncertain");
+
+    mockFetchMultipleRefundImpl = async () => ({ entity: "collection", count: 1, items: [createdOnGateway] });
+    const recRes = await api("POST", `/api/payment/refund/${order._id}/reconcile`, { token: adminToken });
+    assert.equal(recRes.status, 200);
+    assert.equal(stores.orders[0].refundAmount, 500);
+    assert.equal(stores.orders[0].activeRefundAttempt, null);
   });
 });
