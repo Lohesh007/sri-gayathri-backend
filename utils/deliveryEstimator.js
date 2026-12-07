@@ -9,8 +9,34 @@ const STORE_DISPATCH_LOCATION = Object.freeze({
 
 const DISTANCE_THRESHOLD_KM = 1000;
 const DELIVERY_PROVIDER_TIMEOUT_MS = 8000;
+const DISTANCE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_DISTANCE_CACHE_ENTRIES = 500;
 
 let customDistanceProvider = null;
+const distanceCache = new Map();
+
+const clearDistanceCache = () => {
+  distanceCache.clear();
+};
+
+const getCachedDistanceKm = (pincode) => {
+  const entry = distanceCache.get(pincode);
+  if (!entry) return null;
+  if (Date.now() - entry.cachedAt > DISTANCE_CACHE_TTL_MS) {
+    distanceCache.delete(pincode);
+    return null;
+  }
+  return entry.distanceKm;
+};
+
+const setCachedDistanceKm = (pincode, distanceKm) => {
+  if (!pincode || typeof distanceKm !== "number" || !Number.isFinite(distanceKm)) return;
+  if (distanceCache.size >= MAX_DISTANCE_CACHE_ENTRIES) {
+    const oldestKey = distanceCache.keys().next().value;
+    if (oldestKey) distanceCache.delete(oldestKey);
+  }
+  distanceCache.set(pincode, { distanceKm, cachedAt: Date.now() });
+};
 
 /**
  * Registers an optional distance lookup provider for testing or custom routing adapters.
@@ -18,6 +44,7 @@ let customDistanceProvider = null;
  */
 const setDistanceProvider = (providerFn) => {
   customDistanceProvider = typeof providerFn === "function" ? providerFn : null;
+  clearDistanceCache();
 };
 
 const normalizeIndianPincode = (raw) => {
@@ -133,22 +160,27 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address } = {}) => {
   }
 
   try {
-    const providerResult = customDistanceProvider
-      ? await customDistanceProvider({ pincode: cleanPincode, address, origin: STORE_DISPATCH_LOCATION })
-      : await queryGoogleDistanceMatrixKm({ pincode: cleanPincode, address });
+    let resolvedDistanceKm = getCachedDistanceKm(cleanPincode);
+    if (resolvedDistanceKm === null) {
+      const providerResult = customDistanceProvider
+        ? await customDistanceProvider({ pincode: cleanPincode, address, origin: STORE_DISPATCH_LOCATION })
+        : await queryGoogleDistanceMatrixKm({ pincode: cleanPincode, address });
 
-    if (!providerResult || typeof providerResult.distanceKm !== "number") {
-      const reason = providerResult?.reason || "PROVIDER_NOT_CONFIGURED";
-      const message =
-        reason === "UNSUPPORTED_DESTINATION"
-          ? `We could not verify route distance for PIN code ${cleanPincode}. Standard timeframe (5–10 days within 1,000 km; 10–12 days at 1,000 km+) applies upon dispatch from Velankanni.`
-          : reason === "PROVIDER_NOT_CONFIGURED"
-            ? "Automatic distance lookup is not configured yet (5–10 days within 1,000 km; 10–12 days for 1,000 km+ from Velankanni). You may proceed with your order."
-            : undefined;
-      return buildUnavailableResult({ pincode: cleanPincode, reason, message });
+      if (!providerResult || typeof providerResult.distanceKm !== "number") {
+        const reason = providerResult?.reason || "PROVIDER_NOT_CONFIGURED";
+        const message =
+          reason === "UNSUPPORTED_DESTINATION"
+            ? `We could not verify route distance for PIN code ${cleanPincode}. Standard timeframe (5–10 days within 1,000 km; 10–12 days at 1,000 km+) applies upon dispatch from Velankanni.`
+            : reason === "PROVIDER_NOT_CONFIGURED"
+              ? "Automatic distance lookup is not configured yet (5–10 days within 1,000 km; 10–12 days for 1,000 km+ from Velankanni). You may proceed with your order."
+              : undefined;
+        return buildUnavailableResult({ pincode: cleanPincode, reason, message });
+      }
+      resolvedDistanceKm = providerResult.distanceKm;
+      setCachedDistanceKm(cleanPincode, resolvedDistanceKm);
     }
 
-    const bandInfo = getDeliveryBandForDistanceKm(providerResult.distanceKm);
+    const bandInfo = getDeliveryBandForDistanceKm(resolvedDistanceKm);
     if (!bandInfo) {
       return buildUnavailableResult({ pincode: cleanPincode, reason: "UNAVAILABLE" });
     }
@@ -159,12 +191,12 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address } = {}) => {
       reason: null,
       pincode: cleanPincode,
       origin: STORE_DISPATCH_LOCATION.name,
-      distanceKm: providerResult.distanceKm,
+      distanceKm: resolvedDistanceKm,
       band: bandInfo.band,
       label: bandInfo.label,
       minDays: bandInfo.minDays,
       maxDays: bandInfo.maxDays,
-      message: `Estimated delivery from Velankanni (${providerResult.distanceKm} km): ${bandInfo.label}.`,
+      message: `Estimated delivery from Velankanni (${resolvedDistanceKm} km): ${bandInfo.label}.`,
     };
   } catch (err) {
     console.error("Delivery distance lookup error:", err?.message || err);
@@ -178,6 +210,7 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address } = {}) => {
 module.exports = {
   STORE_DISPATCH_LOCATION,
   DISTANCE_THRESHOLD_KM,
+  clearDistanceCache,
   setDistanceProvider,
   normalizeIndianPincode,
   isValidIndianPincode,

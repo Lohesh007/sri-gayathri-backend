@@ -488,6 +488,7 @@ const getRefundInitiatedEmail = ({
   customerName = "Customer",
   orderId = "",
   refundId = "",
+  paymentId = "",
   refundAmount = 0,
   orderTotalAmount = 0,
   initiatedAt = new Date(),
@@ -522,6 +523,11 @@ const getRefundInitiatedEmail = ({
           <td style="padding: 7px 0; color: #887799; font-weight: 600;">Razorpay Refund ID:</td>
           <td style="padding: 7px 0; color: #2c004f; font-weight: 700;">${escapeHtml(refundId)}</td>
         </tr>
+        ${paymentId ? `
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Payment Reference:</td>
+          <td style="padding: 7px 0; color: #2c004f; font-weight: 600;">${escapeHtml(paymentId)}</td>
+        </tr>` : ""}
         <tr>
           <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refunded Amount:</td>
           <td style="padding: 7px 0; color: ${brandColorPrimary}; font-weight: 800;">

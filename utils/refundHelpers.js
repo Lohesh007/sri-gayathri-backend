@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const Order = require("../models/Order");
 const WebhookEvent = require("../models/WebhookEvent");
 const sendEmail = require("./sendEmail");
 const { getAdminEmails } = require("../config/adminEmails");
@@ -59,11 +60,19 @@ const getCommittedRefundPaise = (order) => {
     .reduce((sum, r) => sum + toPaise(r.amount), 0);
 };
 
+const getOrderMaxRefundablePaise = (order) => {
+  const capturedPaise = Number(order?.capturedAmountPaise);
+  if (Number.isFinite(capturedPaise) && capturedPaise > 0) {
+    return Math.round(capturedPaise);
+  }
+  return toPaise(order?.totalAmount);
+};
+
 /**
  * Validates whether an incoming webhook refund amount stays within the captured payment amount.
  */
 const validateWebhookRefundAmount = (order, refundId, amountPaise, targetStatus) => {
-  const maxOrderPaise = toPaise(order?.totalAmount);
+  const maxOrderPaise = getOrderMaxRefundablePaise(order);
   if (!Number.isFinite(amountPaise) || amountPaise <= 0 || amountPaise > maxOrderPaise) {
     return false;
   }
@@ -105,18 +114,39 @@ const computeOrderRefundSummary = (order) => {
   }
 
   const nonFailedTotalInr = roundInr(getCommittedRefundPaise(order) / 100);
-  const latestRefund = list[list.length - 1];
+  let latestRefund = list[0];
+  let latestTime = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < list.length; i += 1) {
+    const candidate = list[i];
+    const parsed = candidate?.initiatedAt ? new Date(candidate.initiatedAt).getTime() : 0;
+    const candidateTime = Number.isFinite(parsed) ? parsed : 0;
+    if (candidateTime >= latestTime) {
+      latestRefund = candidate;
+      latestTime = candidateTime;
+    }
+  }
+
+  const hasFailedNotification = list.some((r) => {
+    const notifs = r?.notifications;
+    if (!notifs) return false;
+    return (
+      notifs.initiated?.status === "failed" ||
+      notifs.processed?.status === "failed" ||
+      notifs.failedAdmin?.status === "failed"
+    );
+  });
+
   const hasProcessing = list.some((r) => r.status === "processing");
   const hasPending = list.some((r) => r.status === "pending");
   const hasProcessed = list.some((r) => r.status === "processed");
 
   if (hasProcessing) {
     order.refundStatus = "processing";
-    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt);
+    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt || hasFailedNotification);
     order.refundFailureReason = hasUncertainAttempt ? order.activeRefundAttempt.errorMessage : undefined;
   } else if (hasPending) {
     order.refundStatus = "pending";
-    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt);
+    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt || hasFailedNotification);
     order.refundFailureReason = hasUncertainAttempt ? order.activeRefundAttempt.errorMessage : undefined;
   } else if (latestRefund.status === "failed") {
     order.refundStatus = "failed";
@@ -124,23 +154,23 @@ const computeOrderRefundSummary = (order) => {
     order.refundFailureReason = latestRefund.failureReason || "Refund failed in Razorpay";
   } else if (hasProcessed) {
     order.refundStatus = "processed";
-    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt);
+    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt || hasFailedNotification);
     order.refundFailureReason = hasUncertainAttempt ? order.activeRefundAttempt.errorMessage : undefined;
   } else {
     order.refundStatus = "none";
-    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt);
+    order.refundNotificationNeedsAttention = Boolean(hasUncertainAttempt || hasFailedNotification);
     order.refundFailureReason = hasUncertainAttempt ? order.activeRefundAttempt.errorMessage : undefined;
   }
 
   order.refundId = latestRefund.refundId;
   order.refundAmount = nonFailedTotalInr;
 
-  const firstInitiated = list.find((r) => r.initiatedAt)?.initiatedAt;
-  const latestProcessed = [...list].reverse().find((r) => r.processedAt)?.processedAt;
+  const initiatedDates = list.map((r) => r.initiatedAt).filter(Boolean).sort((a, b) => new Date(a) - new Date(b));
+  const processedDates = list.map((r) => r.processedAt).filter(Boolean).sort((a, b) => new Date(a) - new Date(b));
   const latestFailed = latestRefund.status === "failed" ? latestRefund.failedAt : undefined;
 
-  if (firstInitiated) order.refundInitiatedAt = firstInitiated;
-  if (latestProcessed) order.refundProcessedAt = latestProcessed;
+  if (initiatedDates.length > 0) order.refundInitiatedAt = initiatedDates[0];
+  if (processedDates.length > 0) order.refundProcessedAt = processedDates[processedDates.length - 1];
   order.refundFailedAt = latestFailed;
 
   return order;
@@ -151,12 +181,41 @@ const computeOrderRefundSummary = (order) => {
  * (and optionally excluding/including an active uncertain attempt).
  */
 const getRemainingRefundableInr = (order, { includePendingAttempt = false } = {}) => {
-  const maxOrderPaise = toPaise(order?.totalAmount);
+  const maxOrderPaise = getOrderMaxRefundablePaise(order);
   let committedPaise = getCommittedRefundPaise(order);
   if (includePendingAttempt && order?.activeRefundAttempt?.amount) {
     committedPaise += toPaise(order.activeRefundAttempt.amount);
   }
   return Math.max(0, roundInr((maxOrderPaise - committedPaise) / 100));
+};
+
+/**
+ * Applies an optimistic-concurrency mutation against the latest DB Order snapshot,
+ * retrying automatically if a concurrent write bumped the document version.
+ */
+const updateOrderWithRetry = async (orderId, mutateFn, maxAttempts = 5) => {
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const freshOrder = await Order.findById(orderId);
+    if (!freshOrder) {
+      return { order: null, result: null };
+    }
+    const result = await mutateFn(freshOrder);
+    if (result && result.abort === true) {
+      return { order: freshOrder, result };
+    }
+    try {
+      await freshOrder.save();
+      return { order: freshOrder, result };
+    } catch (err) {
+      if (err?.name === "VersionError" && attempt < maxAttempts) {
+        lastError = err;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError;
 };
 
 /**
@@ -201,8 +260,11 @@ const upsertRefundRecord = (order, {
       },
     };
     order.refunds.push(record);
+    const persistedRecord =
+      order.refunds.find((r) => r.refundId === refundId) ||
+      order.refunds[order.refunds.length - 1];
     computeOrderRefundSummary(order);
-    return { record, downgradedOrSkipped: false };
+    return { record: persistedRecord, downgradedOrSkipped: false };
   }
 
   ensureNotificationShape(record);
@@ -356,8 +418,35 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
 
   const notifications = ensureNotificationShape(refundRecord);
   const orderIdStr = order._id.toString();
-  const isPartial = toPaise(refundRecord.amount) < toPaise(order.totalAmount);
+  const maxRefundableInr = roundInr(getOrderMaxRefundablePaise(order) / 100);
+  const isPartial = toPaise(refundRecord.amount) < getOrderMaxRefundablePaise(order);
   const customerName = customer?.username || order.customerName || "Customer";
+
+  const inspectClaimFailure = async (notifKey) => {
+    const latestOrder = await Order.findById(order._id);
+    const latestRecord = latestOrder?.refunds?.find((r) => r.refundId === refundRecord.refundId);
+    if (!latestRecord) return { status: "skipped" };
+    const latestNotifs = ensureNotificationShape(latestRecord);
+    const latestNotif = latestNotifs[notifKey];
+    if (latestNotif.status === "sent") {
+      return { status: "already_sent" };
+    }
+    if (
+      stage === "initiated" &&
+      (latestRecord.status === "processed" ||
+        latestRecord.status === "failed" ||
+        latestNotifs.processed.status === "sent")
+    ) {
+      return { status: "superseded" };
+    }
+    if (stage === "failed" && latestRecord.status === "processed") {
+      return { status: "superseded" };
+    }
+    if (latestNotif.status === "sending") {
+      return { status: "in_flight" };
+    }
+    return { status: "skipped" };
+  };
 
   if (stage === "initiated" || stage === "processed") {
     const notifKey = stage === "initiated" ? "initiated" : "processed";
@@ -374,21 +463,65 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
       return { status: "in_flight" };
     }
 
+    const now = new Date();
+    const staleBefore = new Date(now.getTime() - 60000);
+    const statusKey = `notifications.${notifKey}.status`;
+    const lastAttemptKey = `notifications.${notifKey}.lastAttemptAt`;
+    const elemQuery = {
+      refundId: refundRecord.refundId,
+      [statusKey]: { $ne: "sent" },
+      $or: [
+        { [statusKey]: { $ne: "sending" } },
+        { [lastAttemptKey]: null },
+        { [lastAttemptKey]: { $exists: false } },
+        { [lastAttemptKey]: { $lte: staleBefore } },
+      ],
+    };
+    if (stage === "initiated") {
+      elemQuery.status = { $nin: ["processed", "failed"] };
+      elemQuery["notifications.processed.status"] = { $ne: "sent" };
+    }
+
+    const claimedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        refunds: { $elemMatch: elemQuery },
+      },
+      {
+        $set: {
+          [`refunds.$.notifications.${notifKey}.status`]: "sending",
+          [`refunds.$.notifications.${notifKey}.lastAttemptAt`]: now,
+        },
+        $unset: {
+          [`refunds.$.notifications.${notifKey}.lastError`]: "",
+        },
+        $inc: {
+          [`refunds.$.notifications.${notifKey}.attempts`]: 1,
+        },
+      },
+      { new: true }
+    );
+
+    if (!claimedOrder) {
+      return inspectClaimFailure(notifKey);
+    }
+
+    const claimedRecord =
+      claimedOrder.refunds?.find((r) => r.refundId === refundRecord.refundId) || refundRecord;
+
     if (!customer || !customer.email) {
-      notif.status = "failed";
-      notif.attempts = (notif.attempts || 0) + 1;
-      notif.lastAttemptAt = new Date();
-      notif.lastError = "Missing customer email";
-      await order.save();
+      await updateOrderWithRetry(order._id, (freshOrder) => {
+        const rec = freshOrder.refunds?.find((r) => r.refundId === refundRecord.refundId);
+        if (rec) {
+          const targetNotif = ensureNotificationShape(rec)[notifKey];
+          targetNotif.status = "failed";
+          targetNotif.lastError = "Missing customer email";
+        }
+        computeOrderRefundSummary(freshOrder);
+      });
       console.warn(`Refund ${stage} email skipped: missing customer email for order ${orderIdStr}`);
       return { status: "failed", reason: "missing_email" };
     }
-
-    notif.status = "sending";
-    notif.attempts = (notif.attempts || 0) + 1;
-    notif.lastAttemptAt = new Date();
-    notif.lastError = undefined;
-    await order.save();
 
     const subject =
       stage === "initiated" ? getRefundInitiatedSubject(orderIdStr) : REFUND_PROCESSED_SUBJECT;
@@ -397,37 +530,51 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
         ? getRefundInitiatedEmail({
             customerName,
             orderId: orderIdStr,
-            refundId: refundRecord.refundId,
-            refundAmount: refundRecord.amount,
-            orderTotalAmount: order.totalAmount,
-            initiatedAt: refundRecord.initiatedAt || new Date(),
+            refundId: claimedRecord.refundId,
+            paymentId: claimedRecord.paymentId || claimedOrder.razorpayPaymentId || "",
+            refundAmount: claimedRecord.amount,
+            orderTotalAmount: maxRefundableInr,
+            initiatedAt: claimedRecord.initiatedAt || new Date(),
             isPartial,
           })
         : getRefundProcessedEmail({
             customerName,
             orderId: orderIdStr,
-            refundId: refundRecord.refundId,
-            refundAmount: refundRecord.amount,
-            orderTotalAmount: order.totalAmount,
-            processedAt: refundRecord.processedAt || new Date(),
+            refundId: claimedRecord.refundId,
+            refundAmount: claimedRecord.amount,
+            orderTotalAmount: maxRefundableInr,
+            processedAt: claimedRecord.processedAt || new Date(),
             isPartial,
           });
 
     try {
       await sendEmail(customer.email, subject, html);
       const sentTime = new Date();
-      notif.status = "sent";
-      notif.sentAt = sentTime;
-      notif.lastError = undefined;
-      refundRecord[legacyField] = sentTime;
-      await order.save();
+      await updateOrderWithRetry(order._id, (freshOrder) => {
+        const rec = freshOrder.refunds?.find((r) => r.refundId === refundRecord.refundId);
+        if (rec) {
+          const targetNotif = ensureNotificationShape(rec)[notifKey];
+          targetNotif.status = "sent";
+          targetNotif.sentAt = sentTime;
+          targetNotif.lastError = undefined;
+          rec[legacyField] = sentTime;
+        }
+        computeOrderRefundSummary(freshOrder);
+      });
       return { status: "sent" };
     } catch (err) {
-      notif.status = "failed";
-      notif.lastError = String(err?.message || "Email delivery failed").slice(0, 250);
-      await order.save();
-      console.error(`Refund ${stage} email failed:`, notif.lastError);
-      return { status: "failed", reason: notif.lastError };
+      const errMsg = String(err?.message || "Email delivery failed").slice(0, 250);
+      await updateOrderWithRetry(order._id, (freshOrder) => {
+        const rec = freshOrder.refunds?.find((r) => r.refundId === refundRecord.refundId);
+        if (rec) {
+          const targetNotif = ensureNotificationShape(rec)[notifKey];
+          targetNotif.status = "failed";
+          targetNotif.lastError = errMsg;
+        }
+        computeOrderRefundSummary(freshOrder);
+      });
+      console.error(`Refund ${stage} email failed:`, errMsg);
+      return { status: "failed", reason: errMsg };
     }
   }
 
@@ -443,25 +590,61 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
       return { status: "in_flight" };
     }
 
-    notif.status = "sending";
-    notif.attempts = (notif.attempts || 0) + 1;
-    notif.lastAttemptAt = new Date();
-    notif.lastError = undefined;
-    await order.save();
+    const now = new Date();
+    const staleBefore = new Date(now.getTime() - 60000);
+    const elemQuery = {
+      refundId: refundRecord.refundId,
+      status: { $ne: "processed" },
+      "notifications.failedAdmin.status": { $ne: "sent" },
+      $or: [
+        { "notifications.failedAdmin.status": { $ne: "sending" } },
+        { "notifications.failedAdmin.lastAttemptAt": null },
+        { "notifications.failedAdmin.lastAttemptAt": { $exists: false } },
+        { "notifications.failedAdmin.lastAttemptAt": { $lte: staleBefore } },
+      ],
+    };
+
+    const claimedOrder = await Order.findOneAndUpdate(
+      {
+        _id: order._id,
+        refunds: { $elemMatch: elemQuery },
+      },
+      {
+        $set: {
+          "refunds.$.notifications.failedAdmin.status": "sending",
+          "refunds.$.notifications.failedAdmin.lastAttemptAt": now,
+        },
+        $unset: {
+          "refunds.$.notifications.failedAdmin.lastError": "",
+        },
+        $inc: {
+          "refunds.$.notifications.failedAdmin.attempts": 1,
+        },
+      },
+      { new: true }
+    );
+
+    if (!claimedOrder) {
+      return inspectClaimFailure("failedAdmin");
+    }
+
+    const claimedRecord =
+      claimedOrder.refunds?.find((r) => r.refundId === refundRecord.refundId) || refundRecord;
+    const claimedNotif = ensureNotificationShape(claimedRecord).failedAdmin;
 
     const adminHtml = getAdminRefundFailedAlert({
       orderId: orderIdStr,
       customerName,
-      refundId: refundRecord.refundId,
-      paymentId: refundRecord.paymentId || order.razorpayPaymentId,
-      refundAmount: refundRecord.amount,
-      orderTotalAmount: order.totalAmount,
-      failedAt: refundRecord.failedAt || new Date(),
-      failureReason: refundRecord.failureReason,
+      refundId: claimedRecord.refundId,
+      paymentId: claimedRecord.paymentId || claimedOrder.razorpayPaymentId,
+      refundAmount: claimedRecord.amount,
+      orderTotalAmount: maxRefundableInr,
+      failedAt: claimedRecord.failedAt || new Date(),
+      failureReason: claimedRecord.failureReason,
       isPartial,
     });
 
-    const deliveredSet = new Set(Array.isArray(notif.deliveredRecipients) ? notif.deliveredRecipients : []);
+    const deliveredSet = new Set(Array.isArray(claimedNotif.deliveredRecipients) ? claimedNotif.deliveredRecipients : []);
     const targets = getAdminEmails();
     const pendingTargets = targets.filter((email) => !deliveredSet.has(email));
     let lastErr = null;
@@ -470,7 +653,7 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
       try {
         await sendEmail(
           email,
-          `URGENT Refund Failed #${orderIdStr.slice(-6)} (${refundRecord.refundId})`,
+          `URGENT Refund Failed #${orderIdStr.slice(-6)} (${claimedRecord.refundId})`,
           adminHtml
         );
         deliveredSet.add(email);
@@ -480,23 +663,38 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
       }
     }
 
-    notif.deliveredRecipients = [...deliveredSet];
+    const deliveredList = [...deliveredSet];
     const allDelivered = targets.every((email) => deliveredSet.has(email));
 
     if (allDelivered && targets.length > 0) {
       const sentTime = new Date();
-      notif.status = "sent";
-      notif.sentAt = sentTime;
-      notif.lastError = undefined;
-      refundRecord.failedAdminEmailSentAt = sentTime;
-      await order.save();
+      await updateOrderWithRetry(order._id, (freshOrder) => {
+        const rec = freshOrder.refunds?.find((r) => r.refundId === refundRecord.refundId);
+        if (rec) {
+          const targetNotif = ensureNotificationShape(rec).failedAdmin;
+          targetNotif.deliveredRecipients = deliveredList;
+          targetNotif.status = "sent";
+          targetNotif.sentAt = sentTime;
+          targetNotif.lastError = undefined;
+          rec.failedAdminEmailSentAt = sentTime;
+        }
+        computeOrderRefundSummary(freshOrder);
+      });
       return { status: "sent" };
     }
 
-    notif.status = "failed";
-    notif.lastError = lastErr || "No admin recipients delivered";
-    await order.save();
-    return { status: "failed", reason: notif.lastError };
+    const failureText = lastErr || "No admin recipients delivered";
+    await updateOrderWithRetry(order._id, (freshOrder) => {
+      const rec = freshOrder.refunds?.find((r) => r.refundId === refundRecord.refundId);
+      if (rec) {
+        const targetNotif = ensureNotificationShape(rec).failedAdmin;
+        targetNotif.deliveredRecipients = deliveredList;
+        targetNotif.status = "failed";
+        targetNotif.lastError = failureText;
+      }
+      computeOrderRefundSummary(freshOrder);
+    });
+    return { status: "failed", reason: failureText };
   }
 
   return { status: "ignored" };
@@ -515,82 +713,108 @@ const reconcileOrderRefundsFromGateway = async ({ order, razorpay, customer }) =
   }
 
   const response = await razorpay.payments.fetchMultipleRefund(order.razorpayPaymentId, { count: 100 });
-  const gatewayRefunds = Array.isArray(response?.items) ? response.items : [];
+  const gatewayRefunds = Array.isArray(response?.items) ? [...response.items].reverse() : [];
   const activeAttempt = order.activeRefundAttempt;
 
-  const syncedRefunds = [];
-  let matchedAttemptRefund = null;
+  const { order: updatedOrder, result } = await updateOrderWithRetry(order._id, (freshOrder) => {
+    const syncedRefunds = [];
+    let matchedAttemptRefund = null;
+    const freshActiveAttempt = freshOrder.activeRefundAttempt;
 
-  for (const rzpRefund of gatewayRefunds) {
-    if (!rzpRefund || !rzpRefund.id) continue;
-    if (rzpRefund.payment_id && rzpRefund.payment_id !== order.razorpayPaymentId) continue;
+    for (const rzpRefund of gatewayRefunds) {
+      if (!rzpRefund || !rzpRefund.id) continue;
+      if (rzpRefund.payment_id && rzpRefund.payment_id !== freshOrder.razorpayPaymentId) continue;
 
-    const amountPaise = Number(rzpRefund.amount);
-    const currency = rzpRefund.currency || "INR";
-    const rawStatus = String(rzpRefund.status || "pending").toLowerCase();
-    const mappedStatus =
-      rawStatus === "processed"
-        ? "processed"
-        : rawStatus === "failed"
-          ? "failed"
-          : "processing";
+      const amountPaise = Number(rzpRefund.amount);
+      const currency = rzpRefund.currency || "INR";
+      const rawStatus = String(rzpRefund.status || "pending").toLowerCase();
+      const mappedStatus =
+        rawStatus === "processed"
+          ? "processed"
+          : rawStatus === "failed"
+            ? "failed"
+            : "processing";
 
-    if (currency !== "INR" || !validateWebhookRefundAmount(order, rzpRefund.id, amountPaise, mappedStatus)) {
-      continue;
+      if (currency !== "INR" || !validateWebhookRefundAmount(freshOrder, rzpRefund.id, amountPaise, mappedStatus)) {
+        continue;
+      }
+
+      const rzpAttemptId = rzpRefund.receipt || rzpRefund.notes?.attemptId;
+      if (
+        (activeAttempt && rzpAttemptId === activeAttempt.attemptId) ||
+        (freshActiveAttempt && rzpAttemptId === freshActiveAttempt.attemptId)
+      ) {
+        matchedAttemptRefund = rzpRefund;
+      }
+
+      const eventDate = Number.isFinite(Number(rzpRefund.created_at)) && Number(rzpRefund.created_at) > 0
+        ? new Date(Number(rzpRefund.created_at) * 1000)
+        : new Date();
+      const failureReason =
+        mappedStatus === "failed"
+          ? [rzpRefund.error_code, rzpRefund.error_description].filter(Boolean).join(": ") || "Razorpay reported refund failure"
+          : undefined;
+
+      const { record, downgradedOrSkipped } = upsertRefundRecord(freshOrder, {
+        refundId: rzpRefund.id,
+        attemptId: rzpAttemptId,
+        paymentId: rzpRefund.payment_id || freshOrder.razorpayPaymentId,
+        amountInr: roundInr(amountPaise / 100),
+        currency,
+        targetStatus: mappedStatus,
+        reason: rzpRefund.notes?.reason,
+        failureReason,
+        eventDate,
+      });
+
+      if (!downgradedOrSkipped) {
+        syncedRefunds.push({
+          refundId: record.refundId,
+          stage: mappedStatus === "processed" ? "processed" : mappedStatus === "failed" ? "failed" : "initiated",
+        });
+      }
     }
 
-    const rzpAttemptId = rzpRefund.receipt || rzpRefund.notes?.attemptId;
-    if (activeAttempt && rzpAttemptId === activeAttempt.attemptId) {
-      matchedAttemptRefund = rzpRefund;
+    const hadAttempt = Boolean(freshOrder.activeRefundAttempt || activeAttempt);
+    if (
+      freshOrder.activeRefundAttempt &&
+      (!activeAttempt || freshOrder.activeRefundAttempt.leaseToken === activeAttempt.leaseToken)
+    ) {
+      freshOrder.activeRefundAttempt = null;
     }
+    computeOrderRefundSummary(freshOrder);
 
-    const eventDate = Number.isFinite(Number(rzpRefund.created_at)) && Number(rzpRefund.created_at) > 0
-      ? new Date(Number(rzpRefund.created_at) * 1000)
-      : new Date();
-    const failureReason =
-      mappedStatus === "failed"
-        ? [rzpRefund.error_code, rzpRefund.error_description].filter(Boolean).join(": ") || "Razorpay reported refund failure"
-        : undefined;
+    return {
+      syncedRefunds,
+      matchedAttemptRefund,
+      hadAttempt,
+    };
+  });
 
-    const { record, downgradedOrSkipped } = upsertRefundRecord(order, {
-      refundId: rzpRefund.id,
-      attemptId: rzpAttemptId,
-      paymentId: rzpRefund.payment_id || order.razorpayPaymentId,
-      amountInr: roundInr(amountPaise / 100),
-      currency,
-      targetStatus: mappedStatus,
-      reason: rzpRefund.notes?.reason,
-      failureReason,
-      eventDate,
-    });
-
-    if (!downgradedOrSkipped) {
-      syncedRefunds.push({ record, stage: mappedStatus === "processed" ? "processed" : mappedStatus === "failed" ? "failed" : "initiated" });
-    }
+  if (!updatedOrder || !result) {
+    throw new Error("Order not found during reconciliation");
   }
 
-  // Gateway API responded authoritatively; any prior in_progress/uncertain attempt is now resolved
-  // (either matched by an existing Razorpay refund above, or confirmed absent at Razorpay).
-  const hadAttempt = Boolean(activeAttempt);
-  order.activeRefundAttempt = null;
-  computeOrderRefundSummary(order);
-  await order.save();
-
-  for (const item of syncedRefunds) {
+  for (const item of result.syncedRefunds) {
+    const latestOrder = await Order.findById(updatedOrder._id);
+    const latestRecord = latestOrder?.refunds?.find((r) => r.refundId === item.refundId);
+    if (!latestOrder || !latestRecord) continue;
     await sendRefundNotifications({
-      order,
-      refundRecord: item.record,
+      order: latestOrder,
+      refundRecord: latestRecord,
       stage: item.stage,
       customer,
     });
   }
 
+  const finalOrder = (await Order.findById(updatedOrder._id)) || updatedOrder;
+
   return {
-    matchedAttempt: Boolean(matchedAttemptRefund),
-    matchedAttemptRefundId: matchedAttemptRefund?.id || null,
-    clearedStaleAttempt: hadAttempt && !matchedAttemptRefund,
-    syncedCount: syncedRefunds.length,
-    order,
+    matchedAttempt: Boolean(result.matchedAttemptRefund),
+    matchedAttemptRefundId: result.matchedAttemptRefund?.id || null,
+    clearedStaleAttempt: result.hadAttempt && !result.matchedAttemptRefund,
+    syncedCount: result.syncedRefunds.length,
+    order: finalOrder,
   };
 };
 
@@ -605,9 +829,11 @@ module.exports = {
   toPaise,
   newLeaseToken,
   getCommittedRefundPaise,
+  getOrderMaxRefundablePaise,
   validateWebhookRefundAmount,
   computeOrderRefundSummary,
   getRemainingRefundableInr,
+  updateOrderWithRetry,
   upsertRefundRecord,
   sanitizeOrderForCustomer,
   acquireWebhookEvent,
