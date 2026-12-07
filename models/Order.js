@@ -81,13 +81,30 @@ const orderSchema = new mongoose.Schema({
     },
   ],
 
+  subtotal: { type: Number },
+  shippingCharge: { type: Number, default: 0 },
   totalAmount: { type: Number, required: true },
 
   // NEW FIELDS (required for admin/order notification)
   customerName: { type: String },        // auto filled from user.username
   mobile: { type: String },              // auto filled from user.mobile
   address: { type: String },             // auto filled from user.address
+  pincode: { type: String },
   deliveryInstructions: { type: String }, // User custom notes for delivery
+  deliveryEstimate: {
+    status: {
+      type: String,
+      enum: ["calculated", "unavailable"],
+      default: "unavailable",
+    },
+    label: { type: String },
+    band: { type: String },
+    distanceKm: { type: Number },
+    origin: { type: String },
+    reason: { type: String },
+    message: { type: String },
+    calculatedAt: { type: Date },
+  },
   
   status: { type: String, default: "Pending" },
   razorpayOrderId: { type: String },

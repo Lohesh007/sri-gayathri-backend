@@ -17,6 +17,8 @@ const REFUND_STATUS_RANK = Object.freeze({
 });
 
 const REFUND_INITIATED_SUBJECT = "Refund Initiated – Sri Gayathri Religious";
+const getRefundInitiatedSubject = (orderId) =>
+  `Refund Initiated – Order #${String(orderId || "").slice(-6)}`;
 const REFUND_PROCESSED_SUBJECT = "Your Refund Has Been Processed – Sri Gayathri Religious";
 const REFUND_LEASE_MS = 120000;
 const WEBHOOK_LEASE_MS = 120000;
@@ -388,7 +390,8 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
     notif.lastError = undefined;
     await order.save();
 
-    const subject = stage === "initiated" ? REFUND_INITIATED_SUBJECT : REFUND_PROCESSED_SUBJECT;
+    const subject =
+      stage === "initiated" ? getRefundInitiatedSubject(orderIdStr) : REFUND_PROCESSED_SUBJECT;
     const html =
       stage === "initiated"
         ? getRefundInitiatedEmail({
@@ -594,6 +597,7 @@ const reconcileOrderRefundsFromGateway = async ({ order, razorpay, customer }) =
 module.exports = {
   REFUND_STATUS_RANK,
   REFUND_INITIATED_SUBJECT,
+  getRefundInitiatedSubject,
   REFUND_PROCESSED_SUBJECT,
   REFUND_LEASE_MS,
   WEBHOOK_LEASE_MS,

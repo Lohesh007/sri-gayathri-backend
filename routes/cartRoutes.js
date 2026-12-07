@@ -3,6 +3,7 @@ const router = express.Router();
 const Cart = require("../models/Cart");
 const Product = require("../models/Product");
 const authenticate = require("../middleware/authMiddleware");
+const { calculateOrderPricing, SHIPPING_THRESHOLD_INR } = require("../utils/shippingCalculator");
 
 const parseValidQuantity = (q) => {
   if (typeof q === "boolean" || q === null) return null;
@@ -47,7 +48,15 @@ router.post("/add", authenticate, async (req, res) => {
 router.get("/", authenticate, async (req, res) => {
   try {
     const cart = await Cart.findOne({ user: req.user._id });
-    if (!cart) return res.json({ items: [] });
+    if (!cart) {
+      return res.json({
+        items: [],
+        subtotal: 0,
+        shippingCharge: 0,
+        totalAmount: 0,
+        freeShippingThreshold: SHIPPING_THRESHOLD_INR,
+      });
+    }
     // Refresh cart display values from current product records and drop deleted products.
     const activeItems = [];
     for (const item of cart.items) {
@@ -62,7 +71,9 @@ router.get("/", authenticate, async (req, res) => {
     cart.items = activeItems;
     await cart.save();
     await cart.populate("items.productId", "stock price");
-    res.json(cart);
+    const pricing = calculateOrderPricing(cart.items);
+    const cartPayload = typeof cart.toObject === "function" ? cart.toObject() : { ...cart };
+    res.json({ ...cartPayload, ...pricing });
   } catch (error) {
     res.status(500).json({ message: "Failed to load cart" });
   }
