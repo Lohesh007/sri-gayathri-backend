@@ -180,7 +180,11 @@ const getResetPasswordEmail = (resetUrl) => {
 const getCustomerOrderReceipt = (username, orderId, address, mobile, productListHtml, totalAmount, deliveryInstructions, breakdown = {}) => {
   const hasBreakdown = typeof breakdown?.subtotal === "number" && Number.isFinite(breakdown.subtotal);
   const shippingVal = Number(breakdown?.shippingCharge || 0);
-  const estimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
+  const rawEstimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
+  const estimateZoneName = typeof breakdown?.deliveryEstimate?.zoneName === "string" ? breakdown.deliveryEstimate.zoneName : "";
+  const estimateLabel = rawEstimateLabel
+    ? `${rawEstimateLabel}${estimateZoneName ? ` (${estimateZoneName})` : ""} — Estimate, not guaranteed`
+    : "";
 
   const content = `
     <h2>Thank You for Your Order, ${escapeHtml(username)}!</h2>
@@ -276,7 +280,11 @@ const getOrderStatusUpdateEmail = (username, orderId, status) => {
 const getAdminNewOrderAlert = (orderId, customerName, mobile, address, productListHtml, totalAmount, deliveryInstructions, isWebhook = false, breakdown = {}) => {
   const hasBreakdown = typeof breakdown?.subtotal === "number" && Number.isFinite(breakdown.subtotal);
   const shippingVal = Number(breakdown?.shippingCharge || 0);
-  const estimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
+  const rawEstimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
+  const estimateZoneName = typeof breakdown?.deliveryEstimate?.zoneName === "string" ? breakdown.deliveryEstimate.zoneName : "";
+  const estimateLabel = rawEstimateLabel
+    ? `${rawEstimateLabel}${estimateZoneName ? ` (${estimateZoneName})` : ""} — Estimate, not guaranteed`
+    : "";
 
   const content = `
     <h2 style="color: #2e7d32;">📦 NEW ORDER RECEIVED ${isWebhook ? "(Webhook confirmed)" : ""}</h2>

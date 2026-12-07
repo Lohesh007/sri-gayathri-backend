@@ -1,50 +1,210 @@
-const axios = require("axios");
+const { getIndiaPincode } = require("india-pincode");
 
 const STORE_DISPATCH_LOCATION = Object.freeze({
   name: "Velankanni, Nagapattinam, Tamil Nadu, India",
+  district: "NAGAPATTINAM",
+  state: "TAMIL NADU",
   pincode: "611111",
-  lat: 10.6819,
-  lng: 79.8437,
 });
 
-const DISTANCE_THRESHOLD_KM = 1000;
-const DELIVERY_PROVIDER_TIMEOUT_MS = 8000;
-const DISTANCE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const MAX_DISTANCE_CACHE_ENTRIES = 500;
+const ESTIMATED_DELIVERY_DISCLAIMER =
+  "Estimated delivery times from Velankanni (PIN 611111) are approximate and not guaranteed dates.";
 
-let customDistanceProvider = null;
-const distanceCache = new Map();
+const DELIVERY_ZONES = Object.freeze({
+  nagapattinam_nearby: Object.freeze({
+    zone: "nagapattinam_nearby",
+    zoneName: "Nagapattinam & Nearby Districts",
+    label: "3–5 days",
+    minDays: 3,
+    maxDays: 5,
+    description: "Nagapattinam, Mayiladuthurai, Thiruvarur, Thanjavur, Cuddalore, and Karaikal.",
+  }),
+  tamil_nadu: Object.freeze({
+    zone: "tamil_nadu",
+    zoneName: "Rest of Tamil Nadu",
+    label: "5–7 days",
+    minDays: 5,
+    maxDays: 7,
+    description: "All other districts across Tamil Nadu.",
+  }),
+  nearby_states: Object.freeze({
+    zone: "nearby_states",
+    zoneName: "Nearby States",
+    label: "6–8 days",
+    minDays: 6,
+    maxDays: 8,
+    description: "Kerala, Karnataka, Andhra Pradesh, Telangana, and Puducherry (excluding Karaikal).",
+  }),
+  other_states: Object.freeze({
+    zone: "other_states",
+    zoneName: "Other Indian States",
+    label: "8–12 days",
+    minDays: 8,
+    maxDays: 12,
+    description: "Most mainland Indian states and union territories.",
+  }),
+  remote: Object.freeze({
+    zone: "remote",
+    zoneName: "Remote Locations",
+    label: "11–15 days",
+    minDays: 11,
+    maxDays: 15,
+    description: "Island territories, Himalayan regions, and North-Eastern states.",
+  }),
+});
 
-const clearDistanceCache = () => {
-  distanceCache.clear();
+const NEARBY_TAMIL_NADU_DISTRICTS = new Set([
+  "NAGAPATTINAM",
+  "MAYILADUTHURAI",
+  "THIRUVARUR",
+  "TIRUVARUR",
+  "THANJAVUR",
+  "CUDDALORE",
+]);
+
+const NEARBY_PUDUCHERRY_DISTRICTS = new Set(["KARAIKAL"]);
+
+const NEARBY_STATES = new Set([
+  "KERALA",
+  "KARNATAKA",
+  "ANDHRA PRADESH",
+  "TELANGANA",
+  "PUDUCHERRY",
+]);
+
+const REMOTE_STATES = new Set([
+  "ANDAMAN AND NICOBAR ISLANDS",
+  "LAKSHADWEEP",
+  "LADAKH",
+  "JAMMU AND KASHMIR",
+  "ARUNACHAL PRADESH",
+  "ASSAM",
+  "MANIPUR",
+  "MEGHALAYA",
+  "MIZORAM",
+  "NAGALAND",
+  "SIKKIM",
+  "TRIPURA",
+]);
+
+const ALL_INDIAN_STATES = Object.freeze([
+  "ANDAMAN AND NICOBAR ISLANDS",
+  "ANDHRA PRADESH",
+  "ARUNACHAL PRADESH",
+  "ASSAM",
+  "BIHAR",
+  "CHANDIGARH",
+  "CHHATTISGARH",
+  "DELHI",
+  "GOA",
+  "GUJARAT",
+  "HARYANA",
+  "HIMACHAL PRADESH",
+  "JAMMU AND KASHMIR",
+  "JHARKHAND",
+  "KARNATAKA",
+  "KERALA",
+  "LADAKH",
+  "LAKSHADWEEP",
+  "MADHYA PRADESH",
+  "MAHARASHTRA",
+  "MANIPUR",
+  "MEGHALAYA",
+  "MIZORAM",
+  "NAGALAND",
+  "ODISHA",
+  "PUDUCHERRY",
+  "PUNJAB",
+  "RAJASTHAN",
+  "SIKKIM",
+  "TAMIL NADU",
+  "TELANGANA",
+  "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+  "TRIPURA",
+  "UTTAR PRADESH",
+  "UTTARAKHAND",
+  "WEST BENGAL",
+]);
+
+const CANONICAL_STATE_SET = new Set(ALL_INDIAN_STATES);
+
+const STATE_ALIASES = Object.freeze({
+  PONDICHERRY: "PUDUCHERRY",
+  ORISSA: "ODISHA",
+  UTTARANCHAL: "UTTARAKHAND",
+  TELENGANA: "TELANGANA",
+  "NCT OF DELHI": "DELHI",
+  "NEW DELHI": "DELHI",
+  "DELHI NCR": "DELHI",
+  "JAMMU & KASHMIR": "JAMMU AND KASHMIR",
+  "J & K": "JAMMU AND KASHMIR",
+  "ANDAMAN & NICOBAR": "ANDAMAN AND NICOBAR ISLANDS",
+  "ANDAMAN & NICOBAR ISLANDS": "ANDAMAN AND NICOBAR ISLANDS",
+  "ANDAMAN AND NICOBAR": "ANDAMAN AND NICOBAR ISLANDS",
+  "DADRA AND NAGAR HAVELI": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+  "DADRA & NAGAR HAVELI": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+  "DAMAN AND DIU": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+  "DAMAN & DIU": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+  "DADRA AND NAGAR HAVELI AND DAMAN AND DIU": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+  "DADRA & NAGAR HAVELI AND DAMAN & DIU": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+  "THE DADRA & NAGAR HAVELI AND DAMAN & DIU": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
+});
+
+const DISTRICT_ALIASES = Object.freeze({
+  TIRUVARUR: "THIRUVARUR",
+  TIRUCHIRAPALLI: "TIRUCHIRAPPALLI",
+  TRICHY: "TIRUCHIRAPPALLI",
+  KANYAKUMARI: "KANNIYAKUMARI",
+  TUTICORIN: "THOOTHUKUDI",
+  BANGALORE: "BENGALURU URBAN",
+  "BENGALURU": "BENGALURU URBAN",
+});
+
+const PINCODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_PINCODE_CACHE_ENTRIES = 1000;
+
+let indiaPincodeInstance = null;
+let cachedZoneCatalog = null;
+let customPincodeLookupProvider = null;
+const pincodeCache = new Map();
+
+const getPincodeInstance = () => {
+  if (!indiaPincodeInstance) {
+    indiaPincodeInstance = getIndiaPincode();
+  }
+  return indiaPincodeInstance;
 };
 
-const getCachedDistanceKm = (pincode) => {
-  const entry = distanceCache.get(pincode);
+const clearPincodeCache = () => {
+  pincodeCache.clear();
+};
+
+const getCachedPincodeRecord = (pincode) => {
+  const entry = pincodeCache.get(pincode);
   if (!entry) return null;
-  if (Date.now() - entry.cachedAt > DISTANCE_CACHE_TTL_MS) {
-    distanceCache.delete(pincode);
+  if (Date.now() - entry.cachedAt > PINCODE_CACHE_TTL_MS) {
+    pincodeCache.delete(pincode);
     return null;
   }
-  return entry.distanceKm;
+  return entry.record;
 };
 
-const setCachedDistanceKm = (pincode, distanceKm) => {
-  if (!pincode || typeof distanceKm !== "number" || !Number.isFinite(distanceKm)) return;
-  if (distanceCache.size >= MAX_DISTANCE_CACHE_ENTRIES) {
-    const oldestKey = distanceCache.keys().next().value;
-    if (oldestKey) distanceCache.delete(oldestKey);
+const setCachedPincodeRecord = (pincode, record) => {
+  if (!pincode || !record) return;
+  if (pincodeCache.size >= MAX_PINCODE_CACHE_ENTRIES) {
+    const oldestKey = pincodeCache.keys().next().value;
+    if (oldestKey) pincodeCache.delete(oldestKey);
   }
-  distanceCache.set(pincode, { distanceKm, cachedAt: Date.now() });
+  pincodeCache.set(pincode, { record, cachedAt: Date.now() });
 };
 
 /**
- * Registers an optional distance lookup provider for testing or custom routing adapters.
- * Pass null to restore default environment-driven resolution.
+ * Registers an optional PIN lookup provider for testing custom scenarios or error paths.
+ * Pass null to restore the offline india-pincode dataset.
  */
-const setDistanceProvider = (providerFn) => {
-  customDistanceProvider = typeof providerFn === "function" ? providerFn : null;
-  clearDistanceCache();
+const setPincodeLookupProvider = (providerFn) => {
+  customPincodeLookupProvider = typeof providerFn === "function" ? providerFn : null;
+  clearPincodeCache();
 };
 
 const normalizeIndianPincode = (raw) => {
@@ -60,161 +220,301 @@ const extractIndianPincode = (text) => {
   return matches && matches.length > 0 ? matches[matches.length - 1] : "";
 };
 
-/**
- * Maps verified route distance in kilometers from Velankanni to the store's delivery band:
- * - Distance < 1,000 km  => 5–10 days
- * - Distance >= 1,000 km => 10–12 days
- */
-const getDeliveryBandForDistanceKm = (distanceKm) => {
-  if (typeof distanceKm !== "number" || !Number.isFinite(distanceKm) || distanceKm < 0) {
-    return null;
-  }
-
-  if (distanceKm < DISTANCE_THRESHOLD_KM) {
-    return {
-      band: "within_1000km",
-      label: "5–10 days",
-      minDays: 5,
-      maxDays: 10,
-      thresholdKm: DISTANCE_THRESHOLD_KM,
-    };
-  }
-
-  return {
-    band: "1000km_and_above",
-    label: "10–12 days",
-    minDays: 10,
-    maxDays: 12,
-    thresholdKm: DISTANCE_THRESHOLD_KM,
-  };
+const normalizeWhitespaceUpper = (raw) => {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/\s+/g, " ").toUpperCase();
 };
 
-const buildUnavailableResult = ({ pincode = "", reason = "UNAVAILABLE", message } = {}) => ({
+const normalizeIndianState = (raw) => {
+  const clean = normalizeWhitespaceUpper(raw);
+  if (!clean) return "";
+  const aliased = STATE_ALIASES[clean] || clean;
+  return CANONICAL_STATE_SET.has(aliased) ? aliased : "";
+};
+
+const normalizeDistrictName = (raw) => {
+  const clean = normalizeWhitespaceUpper(raw);
+  if (!clean) return "";
+  return DISTRICT_ALIASES[clean] || clean;
+};
+
+/**
+ * Maps an Indian state and optional district to one of the 5 delivery zones from Velankanni.
+ */
+const classifyDeliveryZone = ({ state, district } = {}) => {
+  const canonicalState = normalizeIndianState(state);
+  if (!canonicalState) return null;
+
+  const cleanDistrict = normalizeDistrictName(district);
+
+  if (canonicalState === "TAMIL NADU") {
+    if (cleanDistrict && NEARBY_TAMIL_NADU_DISTRICTS.has(cleanDistrict)) {
+      return { ...DELIVERY_ZONES.nagapattinam_nearby, state: canonicalState, district: cleanDistrict || null };
+    }
+    return { ...DELIVERY_ZONES.tamil_nadu, state: canonicalState, district: cleanDistrict || null };
+  }
+
+  if (canonicalState === "PUDUCHERRY" && cleanDistrict && NEARBY_PUDUCHERRY_DISTRICTS.has(cleanDistrict)) {
+    return { ...DELIVERY_ZONES.nagapattinam_nearby, state: canonicalState, district: cleanDistrict };
+  }
+
+  if (NEARBY_STATES.has(canonicalState)) {
+    return { ...DELIVERY_ZONES.nearby_states, state: canonicalState, district: cleanDistrict || null };
+  }
+
+  if (REMOTE_STATES.has(canonicalState)) {
+    return { ...DELIVERY_ZONES.remote, state: canonicalState, district: cleanDistrict || null };
+  }
+
+  return { ...DELIVERY_ZONES.other_states, state: canonicalState, district: cleanDistrict || null };
+};
+
+const buildUnavailableResult = ({
+  pincode = "",
+  district = null,
+  state = null,
+  reason = "UNAVAILABLE",
+  canSelectLocationFallback = false,
+  message,
+} = {}) => ({
   available: false,
   status: "unavailable",
   reason,
   pincode,
-  origin: STORE_DISPATCH_LOCATION.name,
-  distanceKm: null,
+  district,
+  state,
+  zone: null,
+  zoneName: null,
   band: null,
   label: null,
   minDays: null,
   maxDays: null,
+  origin: STORE_DISPATCH_LOCATION.name,
+  originPincode: STORE_DISPATCH_LOCATION.pincode,
+  source: null,
+  isApproximate: true,
+  disclaimer: ESTIMATED_DELIVERY_DISCLAIMER,
+  canSelectLocationFallback,
   message:
     message ||
-    "Live distance calculation from Velankanni is currently unavailable for this address (typical delivery: 5–10 days within 1,000 km; 10–12 days for 1,000 km+). You may still proceed with your order.",
+    "Delivery timeframe for this location is currently unavailable. Please select your state and district, or proceed with your order and we will share tracking once dispatched from Velankanni.",
 });
 
-const queryGoogleDistanceMatrixKm = async ({ pincode, address }) => {
-  const apiKey = typeof process.env.GOOGLE_MAPS_API_KEY === "string"
-    ? process.env.GOOGLE_MAPS_API_KEY.trim()
-    : "";
-  if (!apiKey) {
-    return { reason: "PROVIDER_NOT_CONFIGURED" };
+const buildCalculatedResult = ({ zoneInfo, pincode = "", source = "pincode_dataset" }) => {
+  const locationParts = [zoneInfo.district, zoneInfo.state].filter(Boolean);
+  const locationText = locationParts.length > 0 ? locationParts.join(", ") : "your destination";
+  return {
+    available: true,
+    status: "calculated",
+    reason: null,
+    pincode,
+    district: zoneInfo.district,
+    state: zoneInfo.state,
+    zone: zoneInfo.zone,
+    zoneName: zoneInfo.zoneName,
+    band: zoneInfo.zone,
+    label: zoneInfo.label,
+    minDays: zoneInfo.minDays,
+    maxDays: zoneInfo.maxDays,
+    origin: STORE_DISPATCH_LOCATION.name,
+    originPincode: STORE_DISPATCH_LOCATION.pincode,
+    source,
+    isApproximate: true,
+    disclaimer: ESTIMATED_DELIVERY_DISCLAIMER,
+    canSelectLocationFallback: false,
+    message: `Estimated delivery from Velankanni to ${locationText} (${zoneInfo.zoneName}): ${zoneInfo.label}. Estimates only, not guaranteed dates.`,
+  };
+};
+
+const lookupPincodeOffline = async (cleanPincode) => {
+  const cached = getCachedPincodeRecord(cleanPincode);
+  if (cached) return cached;
+
+  let record;
+  if (customPincodeLookupProvider) {
+    const custom = await customPincodeLookupProvider(cleanPincode);
+    if (custom && custom.found && custom.state) {
+      record = {
+        found: true,
+        district: normalizeDistrictName(custom.district || ""),
+        state: normalizeIndianState(custom.state) || normalizeWhitespaceUpper(custom.state),
+      };
+    } else {
+      record = { found: false, reason: custom?.reason || "UNKNOWN_PINCODE" };
+    }
+  } else {
+    const ip = getPincodeInstance();
+    const summary = ip.getPincodeSummary(cleanPincode);
+    if (summary && summary.success && summary.data && summary.data.state) {
+      record = {
+        found: true,
+        district: normalizeDistrictName(summary.data.district || ""),
+        state: normalizeIndianState(summary.data.state) || normalizeWhitespaceUpper(summary.data.state),
+      };
+    } else {
+      record = { found: false, reason: "UNKNOWN_PINCODE" };
+    }
   }
 
-  const destinationQuery = address && address.trim()
-    ? `${address.trim()}, ${pincode}, India`
-    : `${pincode}, India`;
-
-  const response = await axios.get("https://maps.googleapis.com/maps/api/distancematrix/json", {
-    params: {
-      origins: `${STORE_DISPATCH_LOCATION.pincode}, ${STORE_DISPATCH_LOCATION.name}`,
-      destinations: destinationQuery,
-      units: "metric",
-      region: "in",
-      key: apiKey,
-    },
-    timeout: DELIVERY_PROVIDER_TIMEOUT_MS,
-  });
-
-  const data = response?.data;
-  const element = data?.rows?.[0]?.elements?.[0];
-  if (!data || data.status !== "OK" || !element) {
-    return { reason: "UNAVAILABLE" };
-  }
-  if (element.status === "ZERO_RESULTS" || element.status === "NOT_FOUND") {
-    return { reason: "UNSUPPORTED_DESTINATION" };
-  }
-  if (element.status !== "OK" || !Number.isFinite(Number(element?.distance?.value))) {
-    return { reason: "UNAVAILABLE" };
-  }
-
-  const distanceKm = Number((Number(element.distance.value) / 1000).toFixed(1));
-  return { distanceKm };
+  setCachedPincodeRecord(cleanPincode, record);
+  return record;
 };
 
 /**
- * Estimates delivery timeframe from Velankanni using a configured routing/serviceability provider.
- * Never fabricates distance from PIN code digits when no verified provider is configured.
+ * Resolves an offline delivery timeframe estimate from Velankanni (PIN 611111).
+ * Uses the bundled India PIN-code dataset when a valid 6-digit PIN is known,
+ * or an explicit state/district fallback when provided. Never guesses from PIN prefixes.
  */
-const estimateDeliveryFromVelankanni = async ({ pincode, address } = {}) => {
-  const cleanPincode = normalizeIndianPincode(pincode) || extractIndianPincode(address);
-
-  if (!isValidIndianPincode(cleanPincode)) {
+const estimateDeliveryFromVelankanni = async ({ pincode, address, state, district } = {}) => {
+  const explicitPin = normalizeIndianPincode(pincode);
+  if (explicitPin && !isValidIndianPincode(explicitPin)) {
     return buildUnavailableResult({
-      pincode: cleanPincode,
+      pincode: explicitPin,
       reason: "INVALID_PINCODE",
-      message: "Please provide a valid 6-digit Indian PIN code to check your delivery estimate.",
+      canSelectLocationFallback: true,
+      message: "Please provide a valid 6-digit Indian PIN code (e.g. 611111) to check your delivery estimate.",
+    });
+  }
+
+  const cleanPincode = explicitPin || extractIndianPincode(address);
+  const rawState = typeof state === "string" ? state.trim() : "";
+  const rawDistrict = typeof district === "string" ? district.trim() : "";
+
+  if (rawState) {
+    const canonicalState = normalizeIndianState(rawState);
+    if (!canonicalState) {
+      return buildUnavailableResult({
+        pincode: cleanPincode,
+        reason: "INVALID_STATE",
+        canSelectLocationFallback: true,
+        message: "Please select a valid Indian state or union territory for delivery estimation.",
+      });
+    }
+  }
+
+  if (!cleanPincode) {
+    if (rawState) {
+      const zoneInfo = classifyDeliveryZone({ state: rawState, district: rawDistrict });
+      if (zoneInfo) {
+        return buildCalculatedResult({ zoneInfo, pincode: "", source: "state_district_selection" });
+      }
+    }
+    return buildUnavailableResult({
+      pincode: "",
+      reason: "MISSING_DESTINATION",
+      canSelectLocationFallback: true,
+      message: "Enter a 6-digit Indian PIN code or select your state and district to see an estimated delivery timeframe.",
     });
   }
 
   try {
-    let resolvedDistanceKm = getCachedDistanceKm(cleanPincode);
-    if (resolvedDistanceKm === null) {
-      const providerResult = customDistanceProvider
-        ? await customDistanceProvider({ pincode: cleanPincode, address, origin: STORE_DISPATCH_LOCATION })
-        : await queryGoogleDistanceMatrixKm({ pincode: cleanPincode, address });
-
-      if (!providerResult || typeof providerResult.distanceKm !== "number") {
-        const reason = providerResult?.reason || "PROVIDER_NOT_CONFIGURED";
-        const message =
-          reason === "UNSUPPORTED_DESTINATION"
-            ? `We could not verify route distance for PIN code ${cleanPincode}. Standard timeframe (5–10 days within 1,000 km; 10–12 days at 1,000 km+) applies upon dispatch from Velankanni.`
-            : reason === "PROVIDER_NOT_CONFIGURED"
-              ? "Automatic distance lookup is not configured yet (5–10 days within 1,000 km; 10–12 days for 1,000 km+ from Velankanni). You may proceed with your order."
-              : undefined;
-        return buildUnavailableResult({ pincode: cleanPincode, reason, message });
+    const lookup = await lookupPincodeOffline(cleanPincode);
+    if (lookup && lookup.found) {
+      const zoneInfo = classifyDeliveryZone({ state: lookup.state, district: lookup.district });
+      if (zoneInfo) {
+        return buildCalculatedResult({ zoneInfo, pincode: cleanPincode, source: "pincode_dataset" });
       }
-      resolvedDistanceKm = providerResult.distanceKm;
-      setCachedDistanceKm(cleanPincode, resolvedDistanceKm);
     }
 
-    const bandInfo = getDeliveryBandForDistanceKm(resolvedDistanceKm);
-    if (!bandInfo) {
-      return buildUnavailableResult({ pincode: cleanPincode, reason: "UNAVAILABLE" });
+    if (rawState) {
+      const fallbackZone = classifyDeliveryZone({ state: rawState, district: rawDistrict });
+      if (fallbackZone) {
+        return buildCalculatedResult({
+          zoneInfo: fallbackZone,
+          pincode: cleanPincode,
+          source: "state_district_fallback",
+        });
+      }
     }
 
-    return {
-      available: true,
-      status: "calculated",
-      reason: null,
+    const reason = lookup?.reason || "UNKNOWN_PINCODE";
+    const message =
+      reason === "UNKNOWN_PINCODE"
+        ? `PIN code ${cleanPincode} was not found in our offline postal dataset. Please select your state and district below to view an estimated delivery timeframe, or proceed with your order.`
+        : "Offline PIN-code lookup failed for this address. You may select your state and district or proceed with your order.";
+
+    return buildUnavailableResult({
       pincode: cleanPincode,
-      origin: STORE_DISPATCH_LOCATION.name,
-      distanceKm: resolvedDistanceKm,
-      band: bandInfo.band,
-      label: bandInfo.label,
-      minDays: bandInfo.minDays,
-      maxDays: bandInfo.maxDays,
-      message: `Estimated delivery from Velankanni (${resolvedDistanceKm} km): ${bandInfo.label}.`,
-    };
+      reason,
+      canSelectLocationFallback: true,
+      message,
+    });
   } catch (err) {
-    console.error("Delivery distance lookup error:", err?.message || err);
+    console.error("Offline delivery lookup error:", err?.message || err);
+    if (rawState) {
+      const fallbackZone = classifyDeliveryZone({ state: rawState, district: rawDistrict });
+      if (fallbackZone) {
+        return buildCalculatedResult({
+          zoneInfo: fallbackZone,
+          pincode: cleanPincode,
+          source: "state_district_fallback",
+        });
+      }
+    }
     return buildUnavailableResult({
       pincode: cleanPincode,
       reason: "UNAVAILABLE",
+      canSelectLocationFallback: true,
     });
   }
 };
 
+/**
+ * Returns configurable delivery zones, origin details, and India state/district options
+ * sourced from the offline dataset for frontend fallback selectors.
+ */
+const getDeliveryZoneCatalog = () => {
+  if (cachedZoneCatalog) return cachedZoneCatalog;
+
+  const ip = getPincodeInstance();
+  const states = [...ALL_INDIAN_STATES];
+  const districtsByState = {};
+
+  for (const stateName of states) {
+    const rawDistrictsResp = ip.getDistrictsByState(stateName);
+    const rawDistricts = Array.isArray(rawDistrictsResp)
+      ? rawDistrictsResp
+      : Array.isArray(rawDistrictsResp?.data)
+        ? rawDistrictsResp.data
+        : [];
+    const normalized = Array.from(
+      new Set(rawDistricts.map((d) => normalizeDistrictName(d)).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+    districtsByState[stateName] = normalized;
+  }
+
+  cachedZoneCatalog = {
+    origin: STORE_DISPATCH_LOCATION,
+    disclaimer: ESTIMATED_DELIVERY_DISCLAIMER,
+    zones: Object.values(DELIVERY_ZONES),
+    nearbyDistricts: {
+      tamilNadu: ["NAGAPATTINAM", "MAYILADUTHURAI", "THIRUVARUR", "THANJAVUR", "CUDDALORE"],
+      puducherry: ["KARAIKAL"],
+    },
+    states,
+    districtsByState,
+  };
+  return cachedZoneCatalog;
+};
+
 module.exports = {
   STORE_DISPATCH_LOCATION,
-  DISTANCE_THRESHOLD_KM,
-  clearDistanceCache,
-  setDistanceProvider,
+  ESTIMATED_DELIVERY_DISCLAIMER,
+  DELIVERY_ZONES,
+  NEARBY_TAMIL_NADU_DISTRICTS,
+  NEARBY_PUDUCHERRY_DISTRICTS,
+  NEARBY_STATES,
+  REMOTE_STATES,
+  ALL_INDIAN_STATES,
+  clearPincodeCache,
+  clearDistanceCache: clearPincodeCache,
+  setPincodeLookupProvider,
   normalizeIndianPincode,
   isValidIndianPincode,
   extractIndianPincode,
-  getDeliveryBandForDistanceKm,
+  normalizeIndianState,
+  normalizeDistrictName,
+  classifyDeliveryZone,
   estimateDeliveryFromVelankanni,
+  getDeliveryZoneCatalog,
 };
