@@ -29,6 +29,43 @@ const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => {
 
 
 const { getAdminEmails } = require("../config/adminEmails");
+const { estimateDeliveryFromVelankanni } = require("../utils/deliveryEstimator");
+const rateLimit = require("express-rate-limit");
+
+const deliveryEstimateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { trustProxy: false },
+  message: { message: "Too many delivery estimate requests. Please wait a moment and try again." },
+});
+
+/* ======================================================
+      0️⃣  DELIVERY TIMEFRAME ESTIMATE (PRODUCT & CHECKOUT)
+   ====================================================== */
+router.post("/delivery-estimate", deliveryEstimateLimiter, async (req, res) => {
+  try {
+    const { pincode, address } = req.body || {};
+    if (pincode !== undefined && pincode !== null && typeof pincode !== "string" && typeof pincode !== "number") {
+      return res.status(400).json({ message: "Invalid PIN code format" });
+    }
+    if (address !== undefined && typeof address !== "string") {
+      return res.status(400).json({ message: "Invalid delivery address" });
+    }
+    const result = await estimateDeliveryFromVelankanni({
+      pincode,
+      address: typeof address === "string" ? address : "",
+    });
+    if (result.reason === "INVALID_PINCODE") {
+      return res.status(400).json(result);
+    }
+    res.json(result);
+  } catch (error) {
+    console.error("Delivery estimate error:", error);
+    res.status(500).json({ message: "Failed to check delivery estimate" });
+  }
+});
 
 /* ======================================================
       1️⃣  PLACE ORDER  (AFTER PAYMENT SUCCESS)
@@ -219,6 +256,12 @@ router.post("/place", authenticate, async (req, res) => {
       )
       .join("");
 
+    const orderBreakdown = {
+      subtotal: order.subtotal,
+      shippingCharge: order.shippingCharge,
+      deliveryEstimate: order.deliveryEstimate,
+    };
+
     // Prepare email HTML templates
     const adminEmailHtml = getAdminNewOrderAlert(
       order._id.toString(),
@@ -227,7 +270,9 @@ router.post("/place", authenticate, async (req, res) => {
       order.address,
       productListTable,
       totalAmount,
-      order.deliveryInstructions
+      order.deliveryInstructions,
+      false,
+      orderBreakdown
     );
 
     const customerEmailHtml = getCustomerOrderReceipt(
@@ -237,7 +282,8 @@ router.post("/place", authenticate, async (req, res) => {
       order.mobile,
       productListTable,
       totalAmount,
-      order.deliveryInstructions
+      order.deliveryInstructions,
+      orderBreakdown
     );
 
     // Send response immediately so customer gets instant confirmation!

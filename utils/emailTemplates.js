@@ -177,7 +177,11 @@ const getResetPasswordEmail = (resetUrl) => {
 /**
  * 3. Customer Order Receipt Template
  */
-const getCustomerOrderReceipt = (username, orderId, address, mobile, productListHtml, totalAmount, deliveryInstructions) => {
+const getCustomerOrderReceipt = (username, orderId, address, mobile, productListHtml, totalAmount, deliveryInstructions, breakdown = {}) => {
+  const hasBreakdown = typeof breakdown?.subtotal === "number" && Number.isFinite(breakdown.subtotal);
+  const shippingVal = Number(breakdown?.shippingCharge || 0);
+  const estimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
+
   const content = `
     <h2>Thank You for Your Order, ${escapeHtml(username)}!</h2>
     <p>We have successfully received your payment. Our store team is preparing your blessed items for shipping.</p>
@@ -201,8 +205,15 @@ const getCustomerOrderReceipt = (username, orderId, address, mobile, productList
       <h4 style="margin: 0 0 8px; color: ${brandColorPrimary};">📍 Delivery Address</h4>
       <p style="margin: 0; font-size: 14.5px; color: #555;">${escapeHtml(address)}</p>
       <p style="margin: 5px 0 0; font-size: 14.5px; color: #555;"><b>Mobile:</b> ${escapeHtml(mobile)}</p>
+      ${estimateLabel ? `<p style="margin: 6px 0 0; font-size: 14.5px; color: #2c004f;"><b>Estimated Delivery:</b> ${escapeHtml(estimateLabel)}</p>` : ""}
       ${deliveryInstructions ? `<p style="margin: 10px 0 0; font-size: 13.5px; color: #7a14c7; font-style: italic;"><b>Notes:</b> "${escapeHtml(deliveryInstructions)}"</p>` : ""}
     </div>
+
+    ${hasBreakdown ? `
+    <div style="text-align: right; margin-bottom: 8px; font-size: 14.5px; color: #555;">
+      <div><b>Subtotal:</b> ₹${formatAmountInr(breakdown.subtotal)}</div>
+      <div><b>Shipping:</b> ${shippingVal === 0 ? "Free (₹0)" : `₹${formatAmountInr(shippingVal)}`}</div>
+    </div>` : ""}
 
     <h3 style="text-align: right; margin-top: 0; color: ${brandColorPrimary};">
       Amount Paid: <span style="color: ${brandColorSecondary}; font-weight: 800;">₹${totalAmount}</span>
@@ -262,7 +273,11 @@ const getOrderStatusUpdateEmail = (username, orderId, status) => {
 /**
  * 5. Admin New Order Alert Template
  */
-const getAdminNewOrderAlert = (orderId, customerName, mobile, address, productListHtml, totalAmount, deliveryInstructions, isWebhook = false) => {
+const getAdminNewOrderAlert = (orderId, customerName, mobile, address, productListHtml, totalAmount, deliveryInstructions, isWebhook = false, breakdown = {}) => {
+  const hasBreakdown = typeof breakdown?.subtotal === "number" && Number.isFinite(breakdown.subtotal);
+  const shippingVal = Number(breakdown?.shippingCharge || 0);
+  const estimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
+
   const content = `
     <h2 style="color: #2e7d32;">📦 NEW ORDER RECEIVED ${isWebhook ? "(Webhook confirmed)" : ""}</h2>
     <p>A new purchase has been processed successfully through the storefront gateway. Details are provided below:</p>
@@ -283,6 +298,11 @@ const getAdminNewOrderAlert = (orderId, customerName, mobile, address, productLi
         <td style="font-weight: 600; color: #887799; padding: 4px 0; vertical-align: top;">Delivery Address:</td>
         <td style="padding: 4px 0; color: #333; line-height: 1.4;">${escapeHtml(address)}</td>
       </tr>
+      ${estimateLabel ? `
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 4px 0;">Estimated Delivery:</td>
+        <td style="padding: 4px 0; color: #333;">${escapeHtml(estimateLabel)}</td>
+      </tr>` : ""}
       ${deliveryInstructions ? `
       <tr>
         <td style="font-weight: 600; color: #887799; padding: 4px 0; vertical-align: top;">Instructions:</td>
@@ -304,6 +324,12 @@ const getAdminNewOrderAlert = (orderId, customerName, mobile, address, productLi
         ${productListHtml}
       </tbody>
     </table>
+
+    ${hasBreakdown ? `
+    <div style="text-align: right; margin-bottom: 8px; font-size: 14px; color: #555;">
+      <div><b>Subtotal:</b> ₹${formatAmountInr(breakdown.subtotal)}</div>
+      <div><b>Shipping:</b> ${shippingVal === 0 ? "Free (₹0)" : `₹${formatAmountInr(shippingVal)}`}</div>
+    </div>` : ""}
 
     <h3 style="text-align: right; color: ${brandColorPrimary};">
       Total Value: <span style="color: #2e7d32; font-weight: 800;">₹${totalAmount}</span>
@@ -462,6 +488,7 @@ const getRefundInitiatedEmail = ({
   customerName = "Customer",
   orderId = "",
   refundId = "",
+  paymentId = "",
   refundAmount = 0,
   orderTotalAmount = 0,
   initiatedAt = new Date(),
@@ -474,14 +501,15 @@ const getRefundInitiatedEmail = ({
   const frontendUrl = getStoreFrontendUrl();
 
   const content = `
-    <h2>Refund Initiated</h2>
-    <p>Dear ${escapeHtml(customerName)}, your refund request has been successfully initiated with Razorpay. Here are the details for your reference:</p>
+    <h2>Refund Initiated – Order #${escapeHtml(shortOrderId)}</h2>
+    <p>Hello ${escapeHtml(customerName)},</p>
+    <p>Your refund for order <b>#${escapeHtml(shortOrderId)}</b> has been successfully initiated.</p>
 
     <div class="divider"></div>
 
     <div style="text-align: center; margin: 20px 0 25px;">
       <span style="background-color: #fff3cd; border: 1px solid ${brandColorSecondary}; padding: 10px 24px; border-radius: 50px; font-size: 15px; font-weight: 800; color: #7a5200; display: inline-block;">
-        Refund Status: Processing
+        Refund Status: Processing (Initiated)
       </span>
     </div>
 
@@ -495,8 +523,13 @@ const getRefundInitiatedEmail = ({
           <td style="padding: 7px 0; color: #887799; font-weight: 600;">Razorpay Refund ID:</td>
           <td style="padding: 7px 0; color: #2c004f; font-weight: 700;">${escapeHtml(refundId)}</td>
         </tr>
+        ${paymentId ? `
         <tr>
-          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refund Amount:</td>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Payment Reference:</td>
+          <td style="padding: 7px 0; color: #2c004f; font-weight: 600;">${escapeHtml(paymentId)}</td>
+        </tr>` : ""}
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refunded Amount:</td>
           <td style="padding: 7px 0; color: ${brandColorPrimary}; font-weight: 800;">
             ${escapeHtml(amountText)}${isPartial && totalText ? ` <span style="font-size: 12.5px; font-weight: 500; color: #666;">(Partial refund for ${escapeHtml(totalText)} order)</span>` : ""}
           </td>
@@ -514,9 +547,11 @@ const getRefundInitiatedEmail = ({
 
     <div style="background-color: #fffdf5; border-left: 4px solid ${brandColorSecondary}; padding: 14px 16px; border-radius: 6px; margin-bottom: 22px;">
       <p style="margin: 0; font-size: 14.5px; color: #444;">
-        <b>Expected Refund Timeline:</b> Refunds are typically credited within <b>5 to 7 business days</b> to your original payment method. Please note that actual bank processing times may vary depending on your bank, card issuer, or UPI provider.
+        The amount is expected to be credited to your original payment method within <b>5–7 working days</b>. The actual time may vary depending on your bank or payment provider.
       </p>
     </div>
+
+    <p style="font-size: 14.5px; color: #555;">Thank you for shopping with Sri Gayathri Religious.</p>
 
     <div style="background-color: #faf7ff; border: 1px solid #f0e6ff; border-radius: 10px; padding: 14px 16px; margin-bottom: 24px; font-size: 14px; color: #555;">
       <b>Customer Support:</b><br>
@@ -529,8 +564,8 @@ const getRefundInitiatedEmail = ({
     </div>
   `;
   return getBaseTemplate(
-    "Refund Initiated – Sri Gayathri Religious",
-    `Your refund ${amountText} for Order #${shortOrderId} is processing`,
+    `Refund Initiated – Order #${shortOrderId}`,
+    `Your refund ${amountText} for Order #${shortOrderId} has been initiated`,
     content
   );
 };

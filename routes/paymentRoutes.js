@@ -39,6 +39,13 @@ const {
 } = require("../utils/refundHelpers");
 
 const { getAdminEmails } = require("../config/adminEmails");
+const { calculateOrderPricing, toPaise } = require("../utils/shippingCalculator");
+const {
+  normalizeIndianPincode,
+  isValidIndianPincode,
+  extractIndianPincode,
+  estimateDeliveryFromVelankanni,
+} = require("../utils/deliveryEstimator");
 
 let razorpayClientOverride = null;
 const getRazorpayClient = () => {
@@ -74,11 +81,23 @@ const notifyReconciliation = async (order, issueType, paymentId, details) => {
 // CREATE ORDER
 router.post("/create-order", protect, async (req, res) => {
   try {
-    const { deliveryInstructions } = req.body || {};
+    const {
+      deliveryInstructions,
+      pincode,
+      expectedSubtotal,
+      expectedShippingCharge,
+      expectedTotalAmount,
+    } = req.body || {};
     if (deliveryInstructions !== undefined && typeof deliveryInstructions !== "string") {
       return res.status(400).json({ message: "Invalid delivery instructions" });
     }
     const cleanInstructions = typeof deliveryInstructions === "string" ? deliveryInstructions.trim().slice(0, 500) : "";
+
+    const rawPincode = pincode !== undefined && pincode !== null ? normalizeIndianPincode(pincode) : "";
+    if (rawPincode && !isValidIndianPincode(rawPincode)) {
+      return res.status(400).json({ message: "Please enter a valid 6-digit Indian PIN code" });
+    }
+    const resolvedPincode = rawPincode || extractIndianPincode(req.user.address);
 
     const cart = await Cart.findOne({ user: req.user._id });
     if (!cart || cart.items.length === 0) {
@@ -95,11 +114,43 @@ router.post("/create-order", protect, async (req, res) => {
       }
       verifiedItems.push({ productId: product._id, name: product.name, price: product.price, image: product.image, quantity });
     }
-    const totalAmount = verifiedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
-    if (!Number.isFinite(totalAmount) || totalAmount <= 0) return res.status(400).json({ message: "Invalid order total" });
+
+    const { subtotal, shippingCharge, totalAmount } = calculateOrderPricing(verifiedItems);
+    if (!Number.isFinite(totalAmount) || totalAmount <= 0 || subtotal <= 0) {
+      return res.status(400).json({ message: "Invalid order total" });
+    }
+
+    // Reject if frontend expects a mismatched subtotal, shipping fee, or payable total
+    if (
+      (expectedSubtotal !== undefined && toPaise(expectedSubtotal) !== toPaise(subtotal)) ||
+      (expectedShippingCharge !== undefined && toPaise(expectedShippingCharge) !== toPaise(shippingCharge)) ||
+      (expectedTotalAmount !== undefined && toPaise(expectedTotalAmount) !== toPaise(totalAmount))
+    ) {
+      return res.status(400).json({
+        message: "Order pricing or shipping charge has changed. Please review your updated cart before paying.",
+        subtotal,
+        shippingCharge,
+        totalAmount,
+      });
+    }
+
+    const estimateResult = await estimateDeliveryFromVelankanni({
+      pincode: resolvedPincode,
+      address: req.user.address,
+    });
+    const deliveryEstimate = {
+      status: estimateResult.available ? "calculated" : "unavailable",
+      label: estimateResult.label || undefined,
+      band: estimateResult.band || undefined,
+      distanceKm: typeof estimateResult.distanceKm === "number" ? estimateResult.distanceKm : undefined,
+      origin: estimateResult.origin,
+      reason: estimateResult.reason || undefined,
+      message: estimateResult.message,
+      calculatedAt: new Date(),
+    };
 
     const options = {
-      amount: Math.round(totalAmount * 100),
+      amount: toPaise(totalAmount),
       currency: "INR",
       receipt: "receipt_" + Date.now(),
     };
@@ -107,21 +158,32 @@ router.post("/create-order", protect, async (req, res) => {
     const razorpay = getRazorpayClient();
     const razorpayOrder = await razorpay.orders.create(options);
 
-    // Save a PendingPayment Order in the database
+    // Save a PendingPayment Order snapshot in the database
     const pendingOrder = new Order({
       user: req.user._id,
       items: verifiedItems,
+      subtotal,
+      shippingCharge,
       totalAmount,
       customerName: req.user.username,
       mobile: req.user.mobile,
       address: req.user.address,
+      pincode: resolvedPincode || undefined,
       deliveryInstructions: cleanInstructions,
+      deliveryEstimate,
       status: "PendingPayment",
       razorpayOrderId: razorpayOrder.id,
     });
     await pendingOrder.save();
 
-    res.json({ orderId: razorpayOrder.id, amount: totalAmount });
+    res.json({
+      orderId: razorpayOrder.id,
+      amount: totalAmount,
+      subtotal,
+      shippingCharge,
+      pincode: resolvedPincode || null,
+      deliveryEstimate,
+    });
   } catch (error) {
     console.error("Razorpay order error:", error);
     res.status(500).json({ message: "Failed to create Razorpay order" });
@@ -318,6 +380,12 @@ router.post("/webhook", async (req, res) => {
           )
           .join("");
 
+        const orderBreakdown = {
+          subtotal: claimedOrder.subtotal,
+          shippingCharge: claimedOrder.shippingCharge,
+          deliveryEstimate: claimedOrder.deliveryEstimate,
+        };
+
         const adminEmailHtml = getAdminNewOrderAlert(
           claimedOrder._id.toString(),
           claimedOrder.customerName,
@@ -326,7 +394,8 @@ router.post("/webhook", async (req, res) => {
           productListTable,
           claimedOrder.totalAmount,
           claimedOrder.deliveryInstructions,
-          true
+          true,
+          orderBreakdown
         );
 
         for (const email of getAdminEmails()) {
@@ -345,7 +414,8 @@ router.post("/webhook", async (req, res) => {
             claimedOrder.mobile,
             productListTable,
             claimedOrder.totalAmount,
-            claimedOrder.deliveryInstructions
+            claimedOrder.deliveryInstructions,
+            orderBreakdown
           );
           try {
             await sendEmail(user.email, `Order Confirmation & Receipt #${claimedOrder._id.toString().slice(-6)}`, customerEmailHtml);

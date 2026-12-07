@@ -28,10 +28,13 @@ const Order = require("../models/Order");
 const WebhookEvent = require("../models/WebhookEvent");
 const paymentRouter = require("../routes/paymentRoutes");
 const sendEmail = require("../utils/sendEmail");
+const { calculateShippingCharge, calculateOrderPricing } = require("../utils/shippingCalculator");
+const { getDeliveryBandForDistanceKm, setDistanceProvider } = require("../utils/deliveryEstimator");
 const {
   upsertRefundRecord,
   updateOrderWithRetry,
   computeOrderRefundSummary,
+  getRefundInitiatedSubject,
 } = require("../utils/refundHelpers");
 const app = require("../server");
 
@@ -55,6 +58,7 @@ let mockRazorpayRefundCounter = 1;
 let mockRefundImpl = null;
 let mockFetchMultipleRefundImpl = null;
 let mockOrderSaveFailOnce = false;
+let lastRazorpayCreateOrderOpts = null;
 
 const newOid = () => new mongoose.Types.ObjectId();
 function clone(v) {
@@ -459,11 +463,14 @@ before(async () => {
 
   paymentRouter.setRazorpayClient({
     orders: {
-      create: async (opts) => ({
-        id: `order_mock_${mockRazorpayOrderCounter++}`,
-        amount: opts.amount,
-        currency: opts.currency,
-      }),
+      create: async (opts) => {
+        lastRazorpayCreateOrderOpts = opts;
+        return {
+          id: `order_mock_${mockRazorpayOrderCounter++}`,
+          amount: opts.amount,
+          currency: opts.currency,
+        };
+      },
     },
     payments: {
       refund: async (paymentId, opts = {}) => {
@@ -495,6 +502,7 @@ before(async () => {
 after(async () => {
   axios.post = origAxiosPost;
   paymentRouter.setRazorpayClient(null);
+  setDistanceProvider(null);
   if (server) await new Promise((resolve) => server.close(resolve));
 });
 
@@ -511,6 +519,8 @@ beforeEach(() => {
   mockRefundImpl = null;
   mockFetchMultipleRefundImpl = null;
   mockOrderSaveFailOnce = false;
+  lastRazorpayCreateOrderOpts = null;
+  setDistanceProvider(null);
 });
 
 async function api(method, path, { body, token, headers = {}, rawBody } = {}) {
@@ -802,7 +812,9 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
       body: { deliveryInstructions: "Call on arrival <script>alert(1)</script>" },
     });
     assert.equal(createRes.status, 200);
-    assert.equal(createRes.json.amount, 540); // 120*2 + 300*1
+    assert.equal(createRes.json.subtotal, 540); // 120*2 + 300*1
+    assert.equal(createRes.json.shippingCharge, 50); // < 1000 => 50
+    assert.equal(createRes.json.amount, 590);
 
     // Even if product price changes AFTER PendingPayment snapshot, checkout uses snapshot
     stores.products[0].price = 999;
@@ -822,7 +834,9 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
       body: { razorpay_order_id: rzpOrderId, razorpay_payment_id: rzpPaymentId, razorpay_signature: sig },
     });
     assert.equal(place1.status, 200);
-    assert.equal(place1.json.order.totalAmount, 540);
+    assert.equal(place1.json.order.subtotal, 540);
+    assert.equal(place1.json.order.shippingCharge, 50);
+    assert.equal(place1.json.order.totalAmount, 590);
     assert.equal(stores.products[0].stock, 3);
     assert.equal(stores.products[1].stock, 1);
 
@@ -916,7 +930,7 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
 
     const payloadObj = {
       event: "payment.captured",
-      payload: { payment: { entity: { id: "pay_wh_1", order_id: orderId, amount: 20000, currency: "INR" } } },
+      payload: { payment: { entity: { id: "pay_wh_1", order_id: orderId, amount: 25000, currency: "INR" } } },
     };
     const rawStr = JSON.stringify(payloadObj);
 
@@ -1370,7 +1384,7 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
 // 5. Razorpay Refund Creation, Webhooks, Idempotency & Notifications
 // ---------------------------------------------------------------------------
 describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
-  const createPaidOrder = async ({ email = "refundbuyer@example.com", username = "Devotee Priya", totalPrice = 500, mobile = "9000000101" } = {}) => {
+  const createPaidOrder = async ({ email = "refundbuyer@example.com", username = "Devotee Priya", totalPrice = 450, mobile = "9000000101" } = {}) => {
     const { user, token } = await seedUser({ email, username, mobile });
     const p1 = seedProduct({ name: "Brass Diya", price: totalPrice, mrp: totalPrice + 50, stock: 5 });
     await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 1 } });
@@ -1431,13 +1445,14 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
     // Verify Refund Initiated email content & support details
     const initiatedMail = sentEmails.find((e) => e.to === user.email);
     assert.ok(initiatedMail);
-    assert.equal(initiatedMail.subject, "Refund Initiated – Sri Gayathri Religious");
+    assert.equal(initiatedMail.subject, `Refund Initiated – Order #${order._id.toString().slice(-6)}`);
     assert.ok(initiatedMail.html.includes("Arjun"));
     assert.ok(initiatedMail.html.includes(order._id.toString()));
     assert.ok(initiatedMail.html.includes(refundId));
     assert.ok(initiatedMail.html.includes("₹500"));
     assert.ok(initiatedMail.html.includes("Processing"));
-    assert.ok(initiatedMail.html.includes("bank processing times may vary"));
+    assert.ok(initiatedMail.html.includes("5–7 working days"));
+    assert.ok(initiatedMail.html.includes("depending on your bank or payment provider"));
     assert.ok(initiatedMail.html.includes("loheshwaran311@gmail.com"));
 
     // Subsequent refund.created webhook for the same refundId MUST NOT send a duplicate email (notification idempotency)
@@ -1519,7 +1534,10 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
     assert.equal(c1.status, 200);
     assert.equal(c2.status, 200);
     assert.equal(c2.text, "already processed");
-    assert.equal(sentEmails.filter((e) => e.subject === "Refund Initiated – Sri Gayathri Religious").length, 1);
+    assert.equal(
+      sentEmails.filter((e) => e.subject === `Refund Initiated – Order #${order._id.toString().slice(-6)}`).length,
+      1
+    );
 
     // Deliver refund.processed -> updates status cleanly and sends processed email once
     const processedPayload = JSON.stringify({
@@ -1647,7 +1665,7 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
   });
 
   test("partial refunds track partial amounts cleanly, reject over-refunds, and support sequential second refund", async () => {
-    const { user, order, payId } = await createPaidOrder({ email: "partial@example.com", totalPrice: 400 });
+    const { user, order, payId } = await createPaidOrder({ email: "partial@example.com", totalPrice: 350 });
     const { token: adminToken } = await seedUser({ email: "partadmin@example.com", mobile: "9000000104", isAdmin: true });
 
     // Refund ₹150 of ₹400
@@ -1803,7 +1821,7 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
   });
 
   test("email provider failure keeps notification retryable without false sent state, and retry never duplicates", async () => {
-    const { user, order } = await createPaidOrder({ email: "emailretry@example.com", totalPrice: 500 });
+    const { user, order } = await createPaidOrder({ email: "emailretry@example.com", totalPrice: 450 });
     const { token: adminToken } = await seedUser({ email: "emailretryadm@example.com", mobile: "9000000111", isAdmin: true });
 
     emailShouldFail = true;
@@ -1876,7 +1894,7 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
   });
 
   test("uncertain Razorpay timeout prevents blind duplicate refund and recovers safely via reconciliation", async () => {
-    const { user, order, payId } = await createPaidOrder({ email: "reconcile@example.com", totalPrice: 500 });
+    const { user, order, payId } = await createPaidOrder({ email: "reconcile@example.com", totalPrice: 450 });
     const { token: adminToken } = await seedUser({ email: "recadm@example.com", mobile: "9000000112", isAdmin: true });
 
     let refundCalls = 0;
@@ -1931,12 +1949,17 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
     assert.equal(stores.orders[0].activeRefundAttempt, null);
     assert.equal(stores.orders[0].refundStatus, "processing");
     assert.equal(stores.orders[0].refundAmount, 500);
-    assert.equal(sentEmails.filter((e) => e.to === user.email && e.subject === "Refund Initiated – Sri Gayathri Religious").length, 1);
+    assert.equal(
+      sentEmails.filter(
+        (e) => e.to === user.email && e.subject === `Refund Initiated – Order #${order._id.toString().slice(-6)}`
+      ).length,
+      1
+    );
     assert.equal(refundCalls, 1);
   });
 
   test("DB save failure after Razorpay creation locks attempt as uncertain, while failed refunds never count toward refunded total or cumulative webhook cap", async () => {
-    const { order, payId } = await createPaidOrder({ email: "capcheck@example.com", totalPrice: 500 });
+    const { order, payId } = await createPaidOrder({ email: "capcheck@example.com", totalPrice: 450 });
     const { token: adminToken } = await seedUser({ email: "capadm@example.com", mobile: "9000000113", isAdmin: true });
 
     // 1. Simulate Razorpay failure webhook for ₹500 -> refundAmount must stay 0 (not counted as refunded)
@@ -2084,7 +2107,7 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
   test("3. Concurrent POST /refund and faster refund.processed webhook never downgrade refund state, duplicate emails, or allow concurrent over-refunds", async () => {
     const { user, order, payId, rzpOrderId } = await createPaidOrder({
       email: "raceorder@example.com",
-      totalPrice: 500,
+      totalPrice: 450,
     });
     const { token: adminToken } = await seedUser({ email: "raceadm@example.com", mobile: "9000000201", isAdmin: true });
 
@@ -2162,12 +2185,12 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
       1
     );
     assert.equal(
-      sentEmails.filter((e) => e.to === user.email && e.subject === "Refund Initiated – Sri Gayathri Religious").length,
+      sentEmails.filter((e) => e.to === user.email && e.subject === getRefundInitiatedSubject(order._id)).length,
       0
     );
 
     // Parallel partial refunds on another order cannot both acquire lease or exceed balance
-    const partialOrder = await createPaidOrder({ email: "parallelpart@example.com", mobile: "9000000299", totalPrice: 500 });
+    const partialOrder = await createPaidOrder({ email: "parallelpart@example.com", mobile: "9000000299", totalPrice: 450 });
     let parallelCalls = 0;
     mockRefundImpl = async (paymentId, opts) => {
       parallelCalls += 1;
@@ -2194,7 +2217,7 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
   });
 
   test("4 & 5. Notification failure after DB refund save returns HTTP 200 (not 500 UNCERTAIN), concurrent retries send only one email", async () => {
-    const { user, order } = await createPaidOrder({ email: "notifretry@example.com", totalPrice: 500 });
+    const { user, order, payId } = await createPaidOrder({ email: "notifretry@example.com", totalPrice: 450 });
     const { token: adminToken } = await seedUser({ email: "notifadm@example.com", mobile: "9000000202", isAdmin: true });
 
     let rzpRefundCalls = 0;
@@ -2250,9 +2273,12 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
     assert.equal(outcomes.filter((s) => s === "sent").length, 1);
 
     const customerInitiatedEmails = sentEmails.filter(
-      (e) => e.to === user.email && e.subject === "Refund Initiated – Sri Gayathri Religious"
+      (e) => e.to === user.email && e.subject === getRefundInitiatedSubject(order._id)
     );
     assert.equal(customerInitiatedEmails.length, 1);
+    assert.ok(customerInitiatedEmails[0].html.includes("5–7 working days"));
+    assert.ok(customerInitiatedEmails[0].html.includes("rfnd_notif_retry_1"));
+    assert.ok(customerInitiatedEmails[0].html.includes(payId));
     assert.equal(stores.orders[0].refunds[0].notifications.initiated.status, "sent");
     assert.equal(stores.orders[0].refundNotificationNeedsAttention, false);
   });
@@ -2512,5 +2538,210 @@ describe("Razorpay Refund Initiation, Webhooks & Email Notifications", () => {
     } finally {
       Order.findById = origFindById;
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Shipping Charges (< ₹1,000 => ₹50), Delivery Distance Bands & Pricing Integrity
+// ---------------------------------------------------------------------------
+describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
+  test("shipping calculator enforces exact ₹999 vs ₹1,000 vs ₹1,001 boundaries", () => {
+    assert.equal(calculateShippingCharge(0), 0);
+    assert.equal(calculateShippingCharge(450), 50);
+    assert.equal(calculateShippingCharge(999), 50);
+    assert.equal(calculateShippingCharge(1000), 0);
+    assert.equal(calculateShippingCharge(1001), 0);
+    assert.equal(calculateShippingCharge(1500), 0);
+
+    const low = calculateOrderPricing([{ price: 450, quantity: 1 }]);
+    assert.deepEqual(
+      { subtotal: low.subtotal, shippingCharge: low.shippingCharge, totalAmount: low.totalAmount },
+      { subtotal: 450, shippingCharge: 50, totalAmount: 500 }
+    );
+
+    const edge999 = calculateOrderPricing([{ price: 999, quantity: 1 }]);
+    assert.deepEqual(
+      { subtotal: edge999.subtotal, shippingCharge: edge999.shippingCharge, totalAmount: edge999.totalAmount },
+      { subtotal: 999, shippingCharge: 50, totalAmount: 1049 }
+    );
+
+    const edge1000 = calculateOrderPricing([{ price: 500, quantity: 2 }]);
+    assert.deepEqual(
+      { subtotal: edge1000.subtotal, shippingCharge: edge1000.shippingCharge, totalAmount: edge1000.totalAmount },
+      { subtotal: 1000, shippingCharge: 0, totalAmount: 1000 }
+    );
+
+    const edge1001 = calculateOrderPricing([{ price: 1001, quantity: 1 }]);
+    assert.deepEqual(
+      { subtotal: edge1001.subtotal, shippingCharge: edge1001.shippingCharge, totalAmount: edge1001.totalAmount },
+      { subtotal: 1001, shippingCharge: 0, totalAmount: 1001 }
+    );
+  });
+
+  test("delivery distance threshold splits strictly below 1,000 km vs 1,000 km and above", () => {
+    assert.equal(getDeliveryBandForDistanceKm(0).label, "5–10 days");
+    assert.equal(getDeliveryBandForDistanceKm(999).label, "5–10 days");
+    assert.equal(getDeliveryBandForDistanceKm(999.9).label, "5–10 days");
+    assert.equal(getDeliveryBandForDistanceKm(1000).label, "10–12 days");
+    assert.equal(getDeliveryBandForDistanceKm(1000.1).label, "10–12 days");
+    assert.equal(getDeliveryBandForDistanceKm(1500).label, "10–12 days");
+    assert.equal(getDeliveryBandForDistanceKm(-1), null);
+    assert.equal(getDeliveryBandForDistanceKm(Number.NaN), null);
+  });
+
+  test("delivery-estimate endpoint handles invalid PIN, unconfigured provider without guessing, provider errors, and verified distances", async () => {
+    const { token } = await seedUser({ email: "dist@example.com", mobile: "9000000201" });
+
+    // 1. Invalid PIN rejected cleanly
+    const badPin = await api("POST", "/api/orders/delivery-estimate", {
+      token,
+      body: { pincode: "00123" },
+    });
+    assert.equal(badPin.status, 400);
+    assert.equal(badPin.json.reason, "INVALID_PINCODE");
+
+    // 2. Valid PIN with no distance provider configured returns unavailable cleanly (never invents an estimate)
+    const noProv = await api("POST", "/api/orders/delivery-estimate", {
+      token,
+      body: { pincode: "600001" },
+    });
+    assert.equal(noProv.status, 200);
+    assert.equal(noProv.json.available, false);
+    assert.equal(noProv.json.reason, "PROVIDER_NOT_CONFIGURED");
+    assert.equal(noProv.json.label, null);
+
+    // 3. Verified provider < 1,000 km (Chennai ~350 km) => 5–10 days (works unauthenticated too & caches repeated PIN checks)
+    let providerCalls = 0;
+    setDistanceProvider(async ({ pincode }) => {
+      providerCalls += 1;
+      assert.equal(pincode, "600001");
+      return { distanceKm: 350.5 };
+    });
+    const nearRes = await api("POST", "/api/orders/delivery-estimate", {
+      body: { pincode: "600001" },
+    });
+    assert.equal(nearRes.status, 200);
+    assert.equal(nearRes.json.available, true);
+    assert.equal(nearRes.json.distanceKm, 350.5);
+    assert.equal(nearRes.json.label, "5–10 days");
+
+    const nearCached = await api("POST", "/api/orders/delivery-estimate", {
+      token,
+      body: { pincode: "600001" },
+    });
+    assert.equal(nearCached.status, 200);
+    assert.equal(nearCached.json.label, "5–10 days");
+    assert.equal(providerCalls, 1);
+
+    // 4. Verified provider >= 1,000 km (Delhi ~2350 km) => 10–12 days
+    setDistanceProvider(async () => ({ distanceKm: 2350 }));
+    const farRes = await api("POST", "/api/orders/delivery-estimate", {
+      token,
+      body: { pincode: "110001" },
+    });
+    assert.equal(farRes.status, 200);
+    assert.equal(farRes.json.available, true);
+    assert.equal(farRes.json.label, "10–12 days");
+
+    // 5. Provider network/API error falls back safely without crashing or guessing
+    setDistanceProvider(async () => {
+      throw new Error("Upstream routing timeout");
+    });
+    const errRes = await api("POST", "/api/orders/delivery-estimate", {
+      token,
+      body: { pincode: "110001" },
+    });
+    assert.equal(errRes.status, 200);
+    assert.equal(errRes.json.available, false);
+    assert.equal(errRes.json.reason, "UNAVAILABLE");
+  });
+
+  test("checkout rejects manipulated frontend totals, enforces ₹50/<₹1,000 shipping in Razorpay paise, and persists breakdown + estimate snapshot", async () => {
+    const { token } = await seedUser({ email: "ship@example.com", mobile: "9000000202" });
+    const { token: adminToken } = await seedUser({ email: "shipadmin@example.com", mobile: "9000000203", isAdmin: true });
+
+    const p999 = seedProduct({ name: "Bronze Bell", price: 999, mrp: 1100, stock: 5 });
+    const p1 = seedProduct({ name: "Mini Rosary", price: 1, mrp: 10, stock: 5 });
+
+    await api("POST", "/api/cart/add", { token, body: { productId: p999._id, quantity: 1 } });
+
+    // Cart GET returns calculated subtotal + ₹50 shipping + ₹1,049 total
+    const cartLow = await api("GET", "/api/cart", { token });
+    assert.equal(cartLow.status, 200);
+    assert.equal(cartLow.json.subtotal, 999);
+    assert.equal(cartLow.json.shippingCharge, 50);
+    assert.equal(cartLow.json.totalAmount, 1049);
+
+    // Manipulated expectedTotalAmount (trying to skip ₹50 shipping) is rejected cleanly
+    const tamperedExpected = await api("POST", "/api/payment/create-order", {
+      token,
+      body: { pincode: "600001", expectedTotalAmount: 999 },
+    });
+    assert.equal(tamperedExpected.status, 400);
+
+    // Even if client omits expectedTotalAmount and sends fake shippingCharge: 0 / totalAmount: 1, backend charges 104900 paise
+    setDistanceProvider(async () => ({ distanceKm: 999 }));
+    const createLow = await api("POST", "/api/payment/create-order", {
+      token,
+      body: {
+        pincode: "600001",
+        shippingCharge: 0,
+        totalAmount: 1,
+        expectedSubtotal: 999,
+        expectedShippingCharge: 50,
+        expectedTotalAmount: 1049,
+      },
+    });
+    assert.equal(createLow.status, 200);
+    assert.equal(createLow.json.subtotal, 999);
+    assert.equal(createLow.json.shippingCharge, 50);
+    assert.equal(createLow.json.amount, 1049);
+    assert.equal(lastRazorpayCreateOrderOpts.amount, 104900);
+    assert.equal(createLow.json.deliveryEstimate.label, "5–10 days");
+
+    // Place low-subtotal order and verify customer & admin order records persist breakdown & estimate
+    const sigLow = signPayment(createLow.json.orderId, "pay_ship_low_1");
+    const placeLow = await api("POST", "/api/orders/place", {
+      token,
+      body: {
+        razorpay_order_id: createLow.json.orderId,
+        razorpay_payment_id: "pay_ship_low_1",
+        razorpay_signature: sigLow,
+      },
+    });
+    assert.equal(placeLow.status, 200);
+    assert.equal(placeLow.json.order.subtotal, 999);
+    assert.equal(placeLow.json.order.shippingCharge, 50);
+    assert.equal(placeLow.json.order.totalAmount, 1049);
+    assert.equal(placeLow.json.order.pincode, "600001");
+    assert.equal(placeLow.json.order.deliveryEstimate.label, "5–10 days");
+
+    const custHistory = await api("GET", "/api/orders", { token });
+    assert.equal(custHistory.status, 200);
+    assert.equal(custHistory.json[0].subtotal, 999);
+    assert.equal(custHistory.json[0].shippingCharge, 50);
+    assert.equal(custHistory.json[0].totalAmount, 1049);
+    assert.equal(custHistory.json[0].deliveryEstimate.label, "5–10 days");
+
+    const adminHistory = await api("GET", "/api/orders/all", { token: adminToken });
+    assert.equal(adminHistory.status, 200);
+    assert.equal(adminHistory.json[0].subtotal, 999);
+    assert.equal(adminHistory.json[0].shippingCharge, 50);
+    assert.equal(adminHistory.json[0].totalAmount, 1049);
+
+    // Clear provider and verify >= ₹1,000 cart charges ₹0 shipping & checkout still succeeds without distance provider
+    setDistanceProvider(null);
+    await api("POST", "/api/cart/add", { token, body: { productId: p999._id, quantity: 1 } });
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 1 } });
+    const createFree = await api("POST", "/api/payment/create-order", {
+      token,
+      body: { pincode: "110001", expectedTotalAmount: 1000 },
+    });
+    assert.equal(createFree.status, 200);
+    assert.equal(createFree.json.subtotal, 1000);
+    assert.equal(createFree.json.shippingCharge, 0);
+    assert.equal(createFree.json.amount, 1000);
+    assert.equal(lastRazorpayCreateOrderOpts.amount, 100000);
+    assert.equal(createFree.json.deliveryEstimate.status, "unavailable");
   });
 });
