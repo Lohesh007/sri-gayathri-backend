@@ -427,6 +427,262 @@ const getAdminReconciliationAlert = (orderId, customerName, mobile, totalAmount,
   return getBaseTemplate(`Reconciliation Alert #${String(orderId).slice(-6)}`, "Manual payment/stock review required", content);
 };
 
+const formatAmountInr = (amount) => {
+  const num = Number(amount);
+  if (!Number.isFinite(num)) return "0";
+  return Number.isInteger(num) ? String(num) : num.toFixed(2).replace(/\.00$/, "");
+};
+
+const formatEmailDate = (dateValue) => {
+  const d = dateValue ? new Date(dateValue) : new Date();
+  if (Number.isNaN(d.getTime())) return "N/A";
+  try {
+    return d.toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }) + " IST";
+  } catch {
+    return d.toISOString();
+  }
+};
+
+const getStoreFrontendUrl = () => {
+  const raw = typeof process.env.FRONTEND_URL === "string" ? process.env.FRONTEND_URL.trim() : "";
+  return raw && /^https?:\/\//i.test(raw) ? raw.replace(/\/+$/, "") : "https://www.srigayathrireligious.com";
+};
+
+/**
+ * 9. Customer Refund Initiated Email Template
+ */
+const getRefundInitiatedEmail = ({
+  customerName = "Customer",
+  orderId = "",
+  refundId = "",
+  refundAmount = 0,
+  orderTotalAmount = 0,
+  initiatedAt = new Date(),
+  isPartial = false,
+} = {}) => {
+  const safeOrderId = String(orderId);
+  const shortOrderId = safeOrderId.slice(-6);
+  const amountText = `₹${formatAmountInr(refundAmount)}`;
+  const totalText = orderTotalAmount ? `₹${formatAmountInr(orderTotalAmount)}` : "";
+  const frontendUrl = getStoreFrontendUrl();
+
+  const content = `
+    <h2>Refund Initiated</h2>
+    <p>Dear ${escapeHtml(customerName)}, your refund request has been successfully initiated with Razorpay. Here are the details for your reference:</p>
+
+    <div class="divider"></div>
+
+    <div style="text-align: center; margin: 20px 0 25px;">
+      <span style="background-color: #fff3cd; border: 1px solid ${brandColorSecondary}; padding: 10px 24px; border-radius: 50px; font-size: 15px; font-weight: 800; color: #7a5200; display: inline-block;">
+        Refund Status: Processing
+      </span>
+    </div>
+
+    <div style="background-color: #faf8ff; border: 1px solid #e6d6ff; border-radius: 12px; padding: 18px; margin-bottom: 24px;">
+      <table style="width: 100%; border-collapse: collapse; font-size: 14.5px;">
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600; width: 42%;">Order ID:</td>
+          <td style="padding: 7px 0; color: #2c004f; font-weight: 700;">#${escapeHtml(shortOrderId)} <span style="font-weight: 400; font-size: 12px; color: #777;">(${escapeHtml(safeOrderId)})</span></td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Razorpay Refund ID:</td>
+          <td style="padding: 7px 0; color: #2c004f; font-weight: 700;">${escapeHtml(refundId)}</td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refund Amount:</td>
+          <td style="padding: 7px 0; color: ${brandColorPrimary}; font-weight: 800;">
+            ${escapeHtml(amountText)}${isPartial && totalText ? ` <span style="font-size: 12.5px; font-weight: 500; color: #666;">(Partial refund for ${escapeHtml(totalText)} order)</span>` : ""}
+          </td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Initiation Date:</td>
+          <td style="padding: 7px 0; color: #333;">${escapeHtml(formatEmailDate(initiatedAt))}</td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refund Status:</td>
+          <td style="padding: 7px 0; color: #7a5200; font-weight: 700;">Processing</td>
+        </tr>
+      </table>
+    </div>
+
+    <div style="background-color: #fffdf5; border-left: 4px solid ${brandColorSecondary}; padding: 14px 16px; border-radius: 6px; margin-bottom: 22px;">
+      <p style="margin: 0; font-size: 14.5px; color: #444;">
+        <b>Expected Refund Timeline:</b> Refunds are typically credited within <b>5 to 7 business days</b> to your original payment method. Please note that actual bank processing times may vary depending on your bank, card issuer, or UPI provider.
+      </p>
+    </div>
+
+    <div style="background-color: #faf7ff; border: 1px solid #f0e6ff; border-radius: 10px; padding: 14px 16px; margin-bottom: 24px; font-size: 14px; color: #555;">
+      <b>Customer Support:</b><br>
+      Email: <a href="mailto:loheshwaran311@gmail.com" style="color: ${brandColorPrimary}; font-weight: 600;">loheshwaran311@gmail.com</a><br>
+      WhatsApp: <a href="https://wa.me/919842004217" style="color: ${brandColorPrimary}; font-weight: 600;">+91 98420 04217</a> | Phone: +91 95975 80853
+    </div>
+
+    <div class="btn-container">
+      <a href="${frontendUrl}/orders" class="btn" target="_blank">View Order &amp; Refund Status</a>
+    </div>
+  `;
+  return getBaseTemplate(
+    "Refund Initiated – Sri Gayathri Religious",
+    `Your refund ${amountText} for Order #${shortOrderId} is processing`,
+    content
+  );
+};
+
+/**
+ * 10. Customer Refund Processed Email Template
+ */
+const getRefundProcessedEmail = ({
+  customerName = "Customer",
+  orderId = "",
+  refundId = "",
+  refundAmount = 0,
+  orderTotalAmount = 0,
+  processedAt = new Date(),
+  isPartial = false,
+} = {}) => {
+  const safeOrderId = String(orderId);
+  const shortOrderId = safeOrderId.slice(-6);
+  const amountText = `₹${formatAmountInr(refundAmount)}`;
+  const totalText = orderTotalAmount ? `₹${formatAmountInr(orderTotalAmount)}` : "";
+  const frontendUrl = getStoreFrontendUrl();
+
+  const content = `
+    <h2 style="color: #2e7d32;">Your Refund Has Been Processed</h2>
+    <p>Dear ${escapeHtml(customerName)}, Razorpay has confirmed that your refund has been successfully processed. Please keep these details for your records:</p>
+
+    <div class="divider"></div>
+
+    <div style="text-align: center; margin: 20px 0 25px;">
+      <span style="background-color: #e8f5e9; border: 1px solid #66bb6a; padding: 10px 24px; border-radius: 50px; font-size: 15px; font-weight: 800; color: #1b5e20; display: inline-block;">
+        Refund Status: Processed
+      </span>
+    </div>
+
+    <div style="background-color: #faf8ff; border: 1px solid #e6d6ff; border-radius: 12px; padding: 18px; margin-bottom: 24px;">
+      <table style="width: 100%; border-collapse: collapse; font-size: 14.5px;">
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600; width: 42%;">Order ID:</td>
+          <td style="padding: 7px 0; color: #2c004f; font-weight: 700;">#${escapeHtml(shortOrderId)} <span style="font-weight: 400; font-size: 12px; color: #777;">(${escapeHtml(safeOrderId)})</span></td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refund ID:</td>
+          <td style="padding: 7px 0; color: #2c004f; font-weight: 700;">${escapeHtml(refundId)}</td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refund Amount:</td>
+          <td style="padding: 7px 0; color: #1b5e20; font-weight: 800;">
+            ${escapeHtml(amountText)}${isPartial && totalText ? ` <span style="font-size: 12.5px; font-weight: 500; color: #666;">(Partial refund for ${escapeHtml(totalText)} order)</span>` : ""}
+          </td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Refund Status:</td>
+          <td style="padding: 7px 0; color: #1b5e20; font-weight: 700;">Processed</td>
+        </tr>
+        <tr>
+          <td style="padding: 7px 0; color: #887799; font-weight: 600;">Date of Processing:</td>
+          <td style="padding: 7px 0; color: #333;">${escapeHtml(formatEmailDate(processedAt))}</td>
+        </tr>
+      </table>
+    </div>
+
+    <div style="background-color: #fffdf5; border-left: 4px solid ${brandColorSecondary}; padding: 14px 16px; border-radius: 6px; margin-bottom: 22px;">
+      <p style="margin: 0; font-size: 14.5px; color: #444;">
+        <b>Important Bank Settlement Note:</b> While Razorpay has completed the refund transfer, your bank or card issuer may take additional time to credit the amount and reflect it in your original payment method statement.
+      </p>
+    </div>
+
+    <div style="background-color: #faf7ff; border: 1px solid #f0e6ff; border-radius: 10px; padding: 14px 16px; margin-bottom: 24px; font-size: 14px; color: #555;">
+      <b>Customer Support:</b><br>
+      Email: <a href="mailto:loheshwaran311@gmail.com" style="color: ${brandColorPrimary}; font-weight: 600;">loheshwaran311@gmail.com</a><br>
+      WhatsApp: <a href="https://wa.me/919842004217" style="color: ${brandColorPrimary}; font-weight: 600;">+91 98420 04217</a> | Phone: +91 95975 80853
+    </div>
+
+    <div class="btn-container">
+      <a href="${frontendUrl}/orders" class="btn" target="_blank">View Order History</a>
+    </div>
+  `;
+  return getBaseTemplate(
+    "Your Refund Has Been Processed – Sri Gayathri Religious",
+    `Your refund of ${amountText} for Order #${shortOrderId} is processed`,
+    content
+  );
+};
+
+/**
+ * 11. Admin Refund Failed Alert Template (Never sent to customer)
+ */
+const getAdminRefundFailedAlert = ({
+  orderId = "",
+  customerName = "Customer",
+  refundId = "",
+  paymentId = "",
+  refundAmount = 0,
+  orderTotalAmount = 0,
+  failedAt = new Date(),
+  failureReason = "",
+  isPartial = false,
+} = {}) => {
+  const safeOrderId = String(orderId);
+  const shortOrderId = safeOrderId.slice(-6);
+  const amountText = `₹${formatAmountInr(refundAmount)}`;
+  const totalText = orderTotalAmount ? `₹${formatAmountInr(orderTotalAmount)}` : "";
+  const frontendUrl = getStoreFrontendUrl();
+
+  const content = `
+    <h2 style="color: #c62828;">URGENT: RAZORPAY REFUND FAILED — MANUAL ATTENTION REQUIRED</h2>
+    <p>Razorpay reported that a refund attempt failed. The customer has NOT been told the money was refunded. Please review this order in Razorpay Dashboard and Admin Orders promptly.</p>
+
+    <div class="divider"></div>
+
+    <table style="width: 100%; font-size: 14.5px; margin-bottom: 20px; border-collapse: collapse;">
+      <tr>
+        <td style="width: 165px; font-weight: 600; color: #887799; padding: 6px 0;">Order ID:</td>
+        <td style="padding: 6px 0; color: #333; font-weight: bold;">#${escapeHtml(shortOrderId)} (${escapeHtml(safeOrderId)})</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 6px 0;">Razorpay Refund ID:</td>
+        <td style="padding: 6px 0; color: #333; font-weight: bold;">${escapeHtml(refundId)}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 6px 0;">Razorpay Payment ID:</td>
+        <td style="padding: 6px 0; color: #333;">${escapeHtml(paymentId || "N/A")}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 6px 0;">Customer Name:</td>
+        <td style="padding: 6px 0; color: #333;">${escapeHtml(customerName)}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 6px 0;">Refund Amount:</td>
+        <td style="padding: 6px 0; color: #c62828; font-weight: bold;">${escapeHtml(amountText)}${isPartial && totalText ? ` (Partial for ${escapeHtml(totalText)} order)` : ""}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 6px 0;">Failure Date:</td>
+        <td style="padding: 6px 0; color: #333;">${escapeHtml(formatEmailDate(failedAt))}</td>
+      </tr>
+      <tr>
+        <td style="font-weight: 600; color: #887799; padding: 6px 0; vertical-align: top;">Failure Details:</td>
+        <td style="padding: 6px 0; color: #c62828; font-weight: 600;">${escapeHtml(failureReason || "Razorpay did not supply an error description; check Razorpay Dashboard")}</td>
+      </tr>
+    </table>
+
+    <div class="btn-container">
+      <a href="${frontendUrl}/admin/orders" class="btn" style="background: #c62828;" target="_blank">Open Admin Orders Dashboard</a>
+    </div>
+  `;
+  return getBaseTemplate(
+    `Refund Failed Alert #${shortOrderId}`,
+    "Manual attention required for failed Razorpay refund",
+    content
+  );
+};
+
 module.exports = {
   getVerificationEmail,
   getResetPasswordEmail,
@@ -435,5 +691,8 @@ module.exports = {
   getAdminNewOrderAlert,
   getAdminShippingUpdateAlert,
   getAdminOrderCancelledAlert,
-  getAdminReconciliationAlert
+  getAdminReconciliationAlert,
+  getRefundInitiatedEmail,
+  getRefundProcessedEmail,
+  getAdminRefundFailedAlert,
 };

@@ -43,7 +43,7 @@ app.use(cors({
 app.use(express.json({
   limit: "2mb",
   verify: (req, res, buf) => {
-    const cleanPath = (req.originalUrl || "").split("?")[0];
+    const cleanPath = (req.originalUrl || req.url || "").split("?")[0].replace(/\/+$/, "").toLowerCase();
     if (cleanPath === "/api/payment/webhook") req.rawBody = Buffer.from(buf);
   },
 }));
@@ -68,6 +68,17 @@ app.use("/api/cart", require("./routes/cartRoutes"));
 app.use("/api/orders", require("./routes/orderRoutes"));
 app.use("/api/categories", require("./routes/categoryRoutes"));
 app.use("/api/payment", require("./routes/paymentRoutes"));
+
+// Centralized JSON error handler (never leaks stack traces, DB URIs, or secrets)
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const rawStatus = Number(err?.statusCode || err?.status);
+  const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+  console.error("Unhandled route error:", err?.message || err);
+  return res.status(status).json({
+    message: status >= 500 ? "Internal server error" : (err?.message || "Request failed"),
+  });
+});
 
 if (require.main === module) {
   validateRequiredEnv();

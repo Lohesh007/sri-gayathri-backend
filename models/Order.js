@@ -1,35 +1,121 @@
 const mongoose = require("mongoose");
 
-const orderSchema = new mongoose.Schema({
-  user: { 
-    type: mongoose.Schema.Types.ObjectId, 
-    ref: "User", 
-    required: true 
-  },
-
-  items: [
-    {
-      productId: { type: mongoose.Schema.Types.ObjectId, ref: "Product" },
-      name: String,
-      price: Number,
-      quantity: { type: Number, default: 1 },
-      image: String,
+const notificationStateSchema = new mongoose.Schema(
+  {
+    status: {
+      type: String,
+      enum: ["not_sent", "sending", "sent", "failed"],
+      default: "not_sent",
     },
-  ],
+    attempts: { type: Number, default: 0 },
+    lastAttemptAt: { type: Date },
+    sentAt: { type: Date },
+    lastError: { type: String },
+    deliveredRecipients: { type: [String], default: [] },
+  },
+  { _id: false }
+);
 
-  totalAmount: { type: Number, required: true },
+const refundRecordSchema = new mongoose.Schema(
+  {
+    refundId: { type: String, required: true },
+    attemptId: { type: String },
+    paymentId: { type: String },
+    amount: { type: Number, required: true },
+    currency: { type: String, default: "INR" },
+    status: {
+      type: String,
+      enum: ["pending", "processing", "processed", "failed"],
+      default: "pending",
+    },
+    reason: { type: String },
+    failureReason: { type: String },
+    initiatedAt: { type: Date, default: Date.now },
+    processedAt: { type: Date },
+    failedAt: { type: Date },
+    initiatedEmailSentAt: { type: Date },
+    processedEmailSentAt: { type: Date },
+    failedAdminEmailSentAt: { type: Date },
+    notifications: {
+      initiated: { type: notificationStateSchema, default: () => ({ status: "not_sent", attempts: 0 }) },
+      processed: { type: notificationStateSchema, default: () => ({ status: "not_sent", attempts: 0 }) },
+      failedAdmin: { type: notificationStateSchema, default: () => ({ status: "not_sent", attempts: 0, deliveredRecipients: [] }) },
+    },
+  },
+  { _id: false }
+);
 
-  // NEW FIELDS (required for admin/order notification)
-  customerName: { type: String },        // auto filled from user.username
-  mobile: { type: String },              // auto filled from user.mobile
-  address: { type: String },             // auto filled from user.address
-  deliveryInstructions: { type: String }, // User custom notes for delivery
-  
-  status: { type: String, default: "Pending" },
-  razorpayOrderId: { type: String },
-  razorpayPaymentId: { type: String, unique: true, sparse: true },
-  createdAt: { type: Date, default: Date.now },
-});
+const activeRefundAttemptSchema = new mongoose.Schema(
+  {
+    attemptId: { type: String, required: true },
+    amount: { type: Number, required: true },
+    reason: { type: String },
+    status: {
+      type: String,
+      enum: ["in_progress", "uncertain"],
+      default: "in_progress",
+    },
+    leaseToken: { type: String, required: true },
+    startedAt: { type: Date, default: Date.now },
+    heartbeatAt: { type: Date, default: Date.now },
+    leaseExpiresAt: { type: Date },
+    errorMessage: { type: String },
+  },
+  { _id: false }
+);
+
+const orderSchema = new mongoose.Schema(
+  {
+    user: { 
+      type: mongoose.Schema.Types.ObjectId, 
+      ref: "User", 
+      required: true 
+    },
+
+    items: [
+      {
+        productId: { type: mongoose.Schema.Types.ObjectId, ref: "Product" },
+        name: String,
+        price: Number,
+        quantity: { type: Number, default: 1 },
+        image: String,
+      },
+    ],
+
+    totalAmount: { type: Number, required: true },
+    capturedAmountPaise: { type: Number },
+    capturedCurrency: { type: String },
+
+    // NEW FIELDS (required for admin/order notification)
+    customerName: { type: String },        // auto filled from user.username
+    mobile: { type: String },              // auto filled from user.mobile
+    address: { type: String },             // auto filled from user.address
+    deliveryInstructions: { type: String }, // User custom notes for delivery
+    
+    status: { type: String, default: "Pending" },
+    razorpayOrderId: { type: String, index: true },
+    razorpayPaymentId: { type: String, unique: true, sparse: true },
+
+    // Refund lifecycle fields (kept strictly separate from order cancellation status)
+    refundStatus: {
+      type: String,
+      enum: ["none", "pending", "processing", "processed", "failed"],
+      default: "none",
+    },
+    refundId: { type: String },
+    refundAmount: { type: Number, default: 0 },
+    refundInitiatedAt: { type: Date },
+    refundProcessedAt: { type: Date },
+    refundFailedAt: { type: Date },
+    refundFailureReason: { type: String },
+    refundNotificationNeedsAttention: { type: Boolean, default: false },
+    activeRefundAttempt: { type: activeRefundAttemptSchema, default: null },
+    refunds: { type: [refundRecordSchema], default: [] },
+
+    createdAt: { type: Date, default: Date.now },
+  },
+  { optimisticConcurrency: true }
+);
 
 const Order = mongoose.model("Order", orderSchema);
 module.exports = Order;

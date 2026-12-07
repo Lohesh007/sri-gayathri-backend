@@ -6,6 +6,7 @@ const Product = require("../models/Product");
 const authenticate = require("../middleware/authMiddleware");
 const isAdmin = require("../middleware/isAdmin");
 const sendEmail = require("../utils/sendEmail");
+const { sanitizeOrderForCustomer } = require("../utils/refundHelpers");
 const {
   getCustomerOrderReceipt,
   getOrderStatusUpdateEmail,
@@ -80,10 +81,10 @@ router.post("/place", authenticate, async (req, res) => {
           return res.status(409).json({
             message: "Payment received, but manual support review is required. Please contact support with your Order ID.",
             orderId: existingOrder._id,
-            order: existingOrder,
+            order: sanitizeOrderForCustomer(existingOrder),
           });
         }
-        return res.json({ message: "Order placed successfully", order: existingOrder });
+        return res.json({ message: "Order placed successfully", order: sanitizeOrderForCustomer(existingOrder) });
       }
       return res.status(409).json({ message: "This order has already been processed with a different payment" });
     }
@@ -120,7 +121,7 @@ router.post("/place", authenticate, async (req, res) => {
         if (currentOrder.status === "ProcessingPayment") {
           return res.status(409).json({ message: "Payment is already being processed", orderId: currentOrder._id });
         }
-        return res.json({ message: "Order placed successfully", order: currentOrder });
+        return res.json({ message: "Order placed successfully", order: sanitizeOrderForCustomer(currentOrder) });
       }
       return res.status(409).json({ message: "Payment is already being processed" });
     }
@@ -182,7 +183,10 @@ router.post("/place", authenticate, async (req, res) => {
       }
 
       // Mark order Pending only after all stock decrements succeed.
-      await Order.updateOne({ _id: order._id }, { $set: { status: "Pending" } });
+      await Order.updateOne(
+        { _id: order._id, status: "ProcessingPayment" },
+        { $set: { status: "Pending" } }
+      );
       order.status = "Pending";
     } catch (dbErr) {
       await recordStockOrDbFailure(`Database failure during order fulfillment: ${dbErr.message}`);
@@ -192,8 +196,12 @@ router.post("/place", authenticate, async (req, res) => {
       });
     }
 
-    // Clear user's cart after successful order & stock decrement
-    await Cart.updateOne({ user: req.user._id }, { $set: { items: [] } });
+    // Clear user's cart after successful order & stock decrement (non-fatal)
+    try {
+      await Cart.updateOne({ user: req.user._id }, { $set: { items: [] } });
+    } catch (cartErr) {
+      console.error("Order placement cart cleanup failed:", cartErr.message);
+    }
 
     const totalAmount = order.totalAmount;
     const productListTable = paidItems
@@ -233,7 +241,7 @@ router.post("/place", authenticate, async (req, res) => {
     );
 
     // Send response immediately so customer gets instant confirmation!
-    res.json({ message: "Order placed successfully", order });
+    res.json({ message: "Order placed successfully", order: sanitizeOrderForCustomer(order) });
 
     // Send emails in background (non-blocking)
     (async () => {
@@ -269,7 +277,7 @@ router.post("/place", authenticate, async (req, res) => {
 router.get("/", authenticate, async (req, res) => {
   try {
     const orders = await Order.find({ user: req.user._id, status: { $ne: "PendingPayment" } }).sort({ createdAt: -1 });
-    res.json(orders);
+    res.json(orders.map(sanitizeOrderForCustomer));
   } catch (error) {
     res.status(500).json({ message: "Failed to load orders" });
   }
@@ -284,7 +292,8 @@ router.put("/cancel/:id", authenticate, async (req, res) => {
 
     if (!existing) return res.status(404).json({ message: "Order not found" });
 
-    if (existing.user._id.toString() !== req.user._id.toString()) {
+    const ownerId = existing.user?._id || existing.user;
+    if (!ownerId || ownerId.toString() !== req.user._id.toString()) {
       return res.status(403).json({ message: "You can only cancel your own orders" });
     }
 
@@ -313,9 +322,13 @@ router.put("/cancel/:id", authenticate, async (req, res) => {
     // Return stock to inventory exactly once
     for (const item of order.items) {
       if (item.productId && Number.isInteger(item.quantity) && item.quantity > 0) {
-        await Product.findByIdAndUpdate(item.productId, {
-          $inc: { stock: item.quantity }
-        });
+        try {
+          await Product.findByIdAndUpdate(item.productId, {
+            $inc: { stock: item.quantity },
+          });
+        } catch (stockErr) {
+          console.error("Cancel order stock restoration failed:", item.productId, stockErr.message);
+        }
       }
     }
 
@@ -347,7 +360,7 @@ router.put("/cancel/:id", authenticate, async (req, res) => {
       }
     }
 
-    res.json({ message: "Order cancelled successfully", order });
+    res.json({ message: "Order cancelled successfully", order: sanitizeOrderForCustomer(order) });
 
   } catch (err) {
     res.status(400).json({ message: "Unable to cancel order" });
@@ -497,7 +510,7 @@ router.put("/:id/update-shipping", authenticate, async (req, res) => {
       }
     }
 
-    res.json({ message: "Shipping details updated successfully", order });
+    res.json({ message: "Shipping details updated successfully", order: sanitizeOrderForCustomer(order) });
   } catch (err) {
     res.status(400).json({ message: "Unable to update shipping details" });
   }
