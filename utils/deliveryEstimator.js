@@ -494,9 +494,44 @@ const lookupPincodeOffline = async (cleanPincode) => {
 };
 
 /**
+ * Validates fallback state/district only when no recognised PIN resolved from the offline dataset.
+ */
+const resolveFallbackEstimate = ({ rawState, rawDistrict, pincode = "" }) => {
+  const validation = validateStateDistrict({ state: rawState, district: rawDistrict });
+  if (!validation.valid) {
+    return buildUnavailableResult({
+      pincode,
+      district: null,
+      state: null,
+      reason: validation.reason,
+      canSelectLocationFallback: true,
+      message: validation.message,
+    });
+  }
+
+  const fallbackZone = classifyDeliveryZone({
+    state: validation.state,
+    district: validation.district,
+  });
+  if (!fallbackZone) {
+    return buildUnavailableResult({
+      pincode,
+      reason: "UNAVAILABLE",
+      canSelectLocationFallback: true,
+    });
+  }
+
+  return buildCalculatedResult({
+    zoneInfo: fallbackZone,
+    pincode,
+    source: pincode ? "state_district_fallback" : "state_district_selection",
+  });
+};
+
+/**
  * Resolves an offline delivery timeframe estimate from Velankanni (PIN 611111).
- * Uses the bundled India PIN-code dataset when a valid 6-digit PIN is known,
- * or a strictly validated State/District fallback when provided. Never guesses from PIN prefixes.
+ * Recognised offline 6-digit PINs are always authoritative and ignore fallback State/District fields.
+ * State/District fallback is validated and applied only when the PIN is unknown, missing, or unavailable.
  */
 const estimateDeliveryFromVelankanni = async ({ pincode, address, state, district } = {}) => {
   const explicitPin = normalizeIndianPincode(pincode);
@@ -513,39 +548,9 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
   const rawState = typeof state === "string" ? state.trim() : "";
   const rawDistrict = typeof district === "string" ? district.trim() : "";
 
-  let validatedFallback = null;
-  if (rawState) {
-    validatedFallback = validateStateDistrict({ state: rawState, district: rawDistrict });
-    if (!validatedFallback.valid) {
-      return buildUnavailableResult({
-        pincode: cleanPincode,
-        district: null,
-        state: null,
-        reason: validatedFallback.reason,
-        canSelectLocationFallback: true,
-        message: validatedFallback.message,
-      });
-    }
-  } else if (rawDistrict && !cleanPincode) {
-    return buildUnavailableResult({
-      pincode: "",
-      district: null,
-      state: null,
-      reason: "INVALID_DISTRICT",
-      canSelectLocationFallback: true,
-      message: "Please select your state before specifying a district so your delivery zone can be verified.",
-    });
-  }
-
   if (!cleanPincode) {
-    if (validatedFallback?.valid) {
-      const zoneInfo = classifyDeliveryZone({
-        state: validatedFallback.state,
-        district: validatedFallback.district,
-      });
-      if (zoneInfo) {
-        return buildCalculatedResult({ zoneInfo, pincode: "", source: "state_district_selection" });
-      }
+    if (rawState || rawDistrict) {
+      return resolveFallbackEstimate({ rawState, rawDistrict, pincode: "" });
     }
     return buildUnavailableResult({
       pincode: "",
@@ -555,80 +560,39 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
     });
   }
 
+  let lookupReason = "UNKNOWN_PINCODE";
   try {
     const lookup = await lookupPincodeOffline(cleanPincode);
     if (lookup && lookup.found) {
-      // Recognised offline PIN data is authoritative and never overridden by customer-selected fallback fields
       const zoneInfo = classifyDeliveryZone({ state: lookup.state, district: lookup.district });
       if (zoneInfo) {
         return buildCalculatedResult({ zoneInfo, pincode: cleanPincode, source: "pincode_dataset" });
       }
-      return buildUnavailableResult({
-        pincode: cleanPincode,
-        reason: "UNAVAILABLE",
-        canSelectLocationFallback: true,
-        message: `Delivery estimate unavailable: location details for PIN code ${cleanPincode} could not be verified. Select a valid state and district, or continue checkout without an estimate.`,
-      });
+      lookupReason = "UNAVAILABLE";
+    } else if (lookup?.reason) {
+      lookupReason = lookup.reason;
     }
-
-    if (rawDistrict && !rawState) {
-      return buildUnavailableResult({
-        pincode: cleanPincode,
-        district: null,
-        state: null,
-        reason: "INVALID_DISTRICT",
-        canSelectLocationFallback: true,
-        message: "Please select your state before specifying a district so your delivery zone can be verified.",
-      });
-    }
-
-    if (validatedFallback?.valid) {
-      const fallbackZone = classifyDeliveryZone({
-        state: validatedFallback.state,
-        district: validatedFallback.district,
-      });
-      if (fallbackZone) {
-        return buildCalculatedResult({
-          zoneInfo: fallbackZone,
-          pincode: cleanPincode,
-          source: "state_district_fallback",
-        });
-      }
-    }
-
-    const reason = lookup?.reason || "UNKNOWN_PINCODE";
-    const message =
-      reason === "UNKNOWN_PINCODE"
-        ? `Delivery estimate unavailable automatically because PIN code ${cleanPincode} was not found in our offline dataset. Select your State and District below, or continue checkout without an estimate.`
-        : "Delivery estimate unavailable from offline PIN lookup. Select a valid State and District, or continue checkout without an estimate.";
-
-    return buildUnavailableResult({
-      pincode: cleanPincode,
-      reason,
-      canSelectLocationFallback: true,
-      message,
-    });
   } catch (err) {
     console.error("Offline delivery lookup error:", err?.message || err);
-    if (validatedFallback?.valid) {
-      const fallbackZone = classifyDeliveryZone({
-        state: validatedFallback.state,
-        district: validatedFallback.district,
-      });
-      if (fallbackZone) {
-        return buildCalculatedResult({
-          zoneInfo: fallbackZone,
-          pincode: cleanPincode,
-          source: "state_district_fallback",
-        });
-      }
-    }
-    return buildUnavailableResult({
-      pincode: cleanPincode,
-      reason: "UNAVAILABLE",
-      canSelectLocationFallback: true,
-    });
+    lookupReason = "UNAVAILABLE";
   }
+
+  // Only validate and apply State/District fallback when the PIN could not be resolved above
+  if (rawState || rawDistrict) {
+    return resolveFallbackEstimate({ rawState, rawDistrict, pincode: cleanPincode });
+  }
+
+  const message =
+    lookupReason === "UNKNOWN_PINCODE"
+      ? `Delivery estimate unavailable automatically because PIN code ${cleanPincode} was not found in our offline dataset. Select your State and District below, or continue checkout without an estimate.`
+      : "Delivery estimate unavailable from offline PIN lookup. Select a valid State and District, or continue checkout without an estimate.";
+
+  return buildUnavailableResult({
+    pincode: cleanPincode,
+    reason: lookupReason,
+    canSelectLocationFallback: true,
+    message,
+  });
 };
 
 /**

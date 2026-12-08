@@ -2789,6 +2789,17 @@ describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
     assert.equal(unknownWithFallback.json.source, "state_district_fallback");
 
     // Unknown PIN + Maharashtra/Mumbai and Assam/Kamrup Metro fallbacks via direct estimator
+    // Unknown PIN + Maharashtra/Mumbai, Tamil Nadu/Nagapattinam, and Assam/Kamrup Metro fallbacks
+    const tnNagapattinamFallback = await api("POST", "/api/orders/delivery-estimate", {
+      body: { pincode: "999999", state: "Tamil Nadu", district: "Nagapattinam" },
+    });
+    assert.equal(tnNagapattinamFallback.status, 200);
+    assert.equal(tnNagapattinamFallback.json.available, true);
+    assert.equal(tnNagapattinamFallback.json.zone, "nagapattinam_nearby");
+    assert.equal(tnNagapattinamFallback.json.label, "3–5 days");
+    assert.equal(tnNagapattinamFallback.json.district, "NAGAPATTINAM");
+    assert.equal(tnNagapattinamFallback.json.source, "state_district_fallback");
+
     const mahFallback = await estimateDeliveryFromVelankanni({ pincode: "999999", state: "Maharashtra", district: "Mumbai" });
     assert.equal(mahFallback.available, true);
     assert.equal(mahFallback.zone, "other_states");
@@ -2801,44 +2812,38 @@ describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
     assert.equal(assamFallback.label, "11–15 days");
     assert.equal(assamFallback.district, "KAMRUP METRO");
 
-    // 6. State changed while old district stayed selected -> strictly rejected as INVALID_DISTRICT
+    // 6. Unknown PIN with invalid/mismatched State or District -> INVALID_DISTRICT / INVALID_STATE
     const staleOldDistrict = await api("POST", "/api/orders/delivery-estimate", {
-      body: { pincode: "999999", state: "Maharashtra", district: "Ernakulam" },
+      body: { pincode: "999999", state: "Maharashtra", district: "Nagapattinam" },
     });
     assert.equal(staleOldDistrict.status, 400);
     assert.equal(staleOldDistrict.json.reason, "INVALID_DISTRICT");
 
-    // 7. Recognised valid PIN (600001 = Chennai, TN, 5–7 days) is NEVER overridden by inconsistent selected district
-    const pinVsNearbyDistrict = await estimateDeliveryFromVelankanni({
-      pincode: "600001",
-      state: "Tamil Nadu",
-      district: "Nagapattinam",
-    });
-    assert.equal(pinVsNearbyDistrict.available, true);
-    assert.equal(pinVsNearbyDistrict.zone, "tamil_nadu");
-    assert.equal(pinVsNearbyDistrict.label, "5–7 days");
-    assert.equal(pinVsNearbyDistrict.district, "CHENNAI");
-    assert.equal(pinVsNearbyDistrict.source, "pincode_dataset");
+    // 7. Recognised valid PIN (600001 = Chennai, TN, 5–7 days) completely ignores fallback fields even if mismatched or invalid
+    for (const overrideFields of [
+      { state: "Maharashtra", district: "Mumbai" },
+      { state: "Tamil Nadu", district: "Mumbai" },
+      { state: "Maharashtra", district: "Nagapattinam" },
+      { state: "Atlantis", district: "FakeDistrict" },
+      { district: "Nagapattinam" },
+    ]) {
+      const res = await estimateDeliveryFromVelankanni({ pincode: "600001", ...overrideFields });
+      assert.equal(res.available, true);
+      assert.equal(res.zone, "tamil_nadu");
+      assert.equal(res.label, "5–7 days");
+      assert.equal(res.district, "CHENNAI");
+      assert.equal(res.state, "TAMIL NADU");
+      assert.equal(res.source, "pincode_dataset");
+    }
 
-    const pinVsStaleDistrictOnly = await estimateDeliveryFromVelankanni({
-      pincode: "600001",
-      district: "Nagapattinam",
+    const httpPinOverrides = await api("POST", "/api/orders/delivery-estimate", {
+      body: { pincode: "600001", state: "Tamil Nadu", district: "Mumbai" },
     });
-    assert.equal(pinVsStaleDistrictOnly.available, true);
-    assert.equal(pinVsStaleDistrictOnly.zone, "tamil_nadu");
-    assert.equal(pinVsStaleDistrictOnly.district, "CHENNAI");
-    assert.equal(pinVsStaleDistrictOnly.source, "pincode_dataset");
-
-    const pinVsOtherState = await estimateDeliveryFromVelankanni({
-      pincode: "600001",
-      state: "Maharashtra",
-      district: "Mumbai",
-    });
-    assert.equal(pinVsOtherState.available, true);
-    assert.equal(pinVsOtherState.zone, "tamil_nadu");
-    assert.equal(pinVsOtherState.label, "5–7 days");
-    assert.equal(pinVsOtherState.district, "CHENNAI");
-    assert.equal(pinVsOtherState.source, "pincode_dataset");
+    assert.equal(httpPinOverrides.status, 200);
+    assert.equal(httpPinOverrides.json.available, true);
+    assert.equal(httpPinOverrides.json.district, "CHENNAI");
+    assert.equal(httpPinOverrides.json.state, "TAMIL NADU");
+    assert.equal(httpPinOverrides.json.source, "pincode_dataset");
 
     // 8. Missing PIN + State/District direct selection resolves cleanly
     const stateOnly = await api("POST", "/api/orders/delivery-estimate", {
@@ -3024,7 +3029,7 @@ describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
     assert.ok(remoteCustMail.html.includes("Remote Locations"));
     assert.ok(remoteCustMail.html.includes("Kamrup Metro, Assam"));
 
-    // 4. Invalid State/District combination during checkout never creates an incorrectly classified estimate
+    // 4. Invalid State/District combination with unknown PIN during checkout never creates an incorrectly classified estimate
     await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 1 } });
     const createInvalidCombo = await api("POST", "/api/payment/create-order", {
       token,
@@ -3040,5 +3045,23 @@ describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
     assert.equal(createInvalidCombo.json.deliveryEstimate.reason, "INVALID_DISTRICT");
     assert.equal(createInvalidCombo.json.deliveryEstimate.zone, undefined);
     assert.equal(createInvalidCombo.json.deliveryEstimate.label, undefined);
+
+    // 5. Recognised PIN 600001 during checkout completely ignores mismatched or invalid fallback State/District fields
+    const createPinWithBadFallback = await api("POST", "/api/payment/create-order", {
+      token,
+      body: {
+        pincode: "600001",
+        state: "Tamil Nadu",
+        district: "Mumbai",
+        expectedTotalAmount: 51,
+      },
+    });
+    assert.equal(createPinWithBadFallback.status, 200);
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.status, "calculated");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.zone, "tamil_nadu");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.label, "5–7 days");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.district, "CHENNAI");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.state, "TAMIL NADU");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.source, "pincode_dataset");
   });
 });
