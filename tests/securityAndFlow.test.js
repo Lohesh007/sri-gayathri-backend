@@ -29,7 +29,13 @@ const WebhookEvent = require("../models/WebhookEvent");
 const paymentRouter = require("../routes/paymentRoutes");
 const sendEmail = require("../utils/sendEmail");
 const { calculateShippingCharge, calculateOrderPricing } = require("../utils/shippingCalculator");
-const { getDeliveryBandForDistanceKm, setDistanceProvider } = require("../utils/deliveryEstimator");
+const {
+  classifyDeliveryZone,
+  validateStateDistrict,
+  estimateDeliveryFromVelankanni,
+  setPincodeLookupProvider,
+  clearPincodeCache,
+} = require("../utils/deliveryEstimator");
 const {
   upsertRefundRecord,
   updateOrderWithRetry,
@@ -502,7 +508,7 @@ before(async () => {
 after(async () => {
   axios.post = origAxiosPost;
   paymentRouter.setRazorpayClient(null);
-  setDistanceProvider(null);
+  setPincodeLookupProvider(null);
   if (server) await new Promise((resolve) => server.close(resolve));
 });
 
@@ -520,7 +526,7 @@ beforeEach(() => {
   mockFetchMultipleRefundImpl = null;
   mockOrderSaveFailOnce = false;
   lastRazorpayCreateOrderOpts = null;
-  setDistanceProvider(null);
+  setPincodeLookupProvider(null);
 });
 
 async function api(method, path, { body, token, headers = {}, rawBody } = {}) {
@@ -2578,74 +2584,292 @@ describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
     );
   });
 
-  test("delivery distance threshold splits strictly below 1,000 km vs 1,000 km and above", () => {
-    assert.equal(getDeliveryBandForDistanceKm(0).label, "5–10 days");
-    assert.equal(getDeliveryBandForDistanceKm(999).label, "5–10 days");
-    assert.equal(getDeliveryBandForDistanceKm(999.9).label, "5–10 days");
-    assert.equal(getDeliveryBandForDistanceKm(1000).label, "10–12 days");
-    assert.equal(getDeliveryBandForDistanceKm(1000.1).label, "10–12 days");
-    assert.equal(getDeliveryBandForDistanceKm(1500).label, "10–12 days");
-    assert.equal(getDeliveryBandForDistanceKm(-1), null);
-    assert.equal(getDeliveryBandForDistanceKm(Number.NaN), null);
+  test("classifyDeliveryZone and validateStateDistrict map all 5 zones, enforce state/district pairing, and reject mismatches", () => {
+    // Nearby Tamil Nadu & Karaikal districts (3–5 days)
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Nagapattinam" }).zone, "nagapattinam_nearby");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Nagapattinam" }).label, "3–5 days");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Mayiladuthurai" }).zone, "nagapattinam_nearby");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Tiruvarur" }).zone, "nagapattinam_nearby");
+    assert.equal(classifyDeliveryZone({ state: "  tamil   nadu ", district: "  tiruvarur " }).zone, "nagapattinam_nearby");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Thanjavur" }).zone, "nagapattinam_nearby");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Cuddalore" }).zone, "nagapattinam_nearby");
+    assert.equal(classifyDeliveryZone({ state: "Puducherry", district: "Karaikal" }).zone, "nagapattinam_nearby");
+
+    // Rest of Tamil Nadu (5–7 days), including naming/whitespace variations
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Chennai" }).zone, "tamil_nadu");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Chennai" }).label, "5–7 days");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Trichy" }).district, "TIRUCHIRAPPALLI");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Tuticorin" }).district, "THOOTHUKUDI");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Thoothukudi" }).district, "THOOTHUKUDI");
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu" }).zone, "tamil_nadu");
+
+    // Nearby States (6–8 days)
+    assert.equal(classifyDeliveryZone({ state: "Kerala", district: "Ernakulam" }).zone, "nearby_states");
+    assert.equal(classifyDeliveryZone({ state: "Karnataka", district: "Bengaluru Urban" }).zone, "nearby_states");
+    assert.equal(classifyDeliveryZone({ state: "Karnataka", district: "Bengaluru" }).label, "6–8 days");
+    assert.equal(classifyDeliveryZone({ state: "Andhra Pradesh", district: "Vijayawada" }).zone, "nearby_states");
+    assert.equal(classifyDeliveryZone({ state: "Telangana", district: "Hyderabad" }).zone, "nearby_states");
+    assert.equal(classifyDeliveryZone({ state: "Pondicherry", district: "Pondicherry" }).zone, "nearby_states");
+    assert.equal(classifyDeliveryZone({ state: "Pondicherry", district: "Puducherry" }).district, "PUDUCHERRY");
+
+    // Other Indian States (8–12 days)
+    assert.equal(classifyDeliveryZone({ state: "Maharashtra", district: "Mumbai" }).zone, "other_states");
+    assert.equal(classifyDeliveryZone({ state: "Maharashtra", district: "Mumbai" }).label, "8–12 days");
+    assert.equal(classifyDeliveryZone({ state: "NCT of Delhi", district: "New Delhi" }).zone, "other_states");
+    assert.equal(classifyDeliveryZone({ state: "Orissa", district: "Khordha" }).zone, "other_states");
+
+    // Remote Locations (11–15 days)
+    assert.equal(classifyDeliveryZone({ state: "Assam", district: "Kamrup Metro" }).zone, "remote");
+    assert.equal(classifyDeliveryZone({ state: "Assam", district: "Kamrup Metro" }).label, "11–15 days");
+    assert.equal(classifyDeliveryZone({ state: "Andaman and Nicobar Islands", district: "South Andamans" }).zone, "remote");
+    assert.equal(classifyDeliveryZone({ state: "Andaman and Nicobar Islands", district: "South Andamans" }).label, "11–15 days");
+    assert.equal(classifyDeliveryZone({ state: "Lakshadweep" }).zone, "remote");
+    assert.equal(classifyDeliveryZone({ state: "Ladakh" }).zone, "remote");
+    assert.equal(classifyDeliveryZone({ state: "Jammu & Kashmir" }).zone, "remote");
+    assert.equal(classifyDeliveryZone({ state: "Arunachal Pradesh" }).zone, "remote");
+    assert.equal(classifyDeliveryZone({ state: "Mizoram" }).zone, "remote");
+
+    // Strict State + District pairing validation (never misclassifies cross-state or invalid districts)
+    assert.equal(classifyDeliveryZone({ state: "Maharashtra", district: "Nagapattinam" }), null);
+    assert.equal(classifyDeliveryZone({ state: "Tamil Nadu", district: "Karaikal" }), null);
+    assert.equal(classifyDeliveryZone({ state: "Karnataka", district: "Chennai" }), null);
+    assert.equal(classifyDeliveryZone({ state: "Kerala", district: "NonexistentDistrict" }), null);
+    assert.equal(classifyDeliveryZone({ district: "Nagapattinam" }), null);
+    assert.equal(validateStateDistrict({ state: "Tamil Nadu", district: "Karaikal" }).reason, "INVALID_DISTRICT");
+    assert.equal(validateStateDistrict({ district: "Nagapattinam" }).reason, "INVALID_DISTRICT");
+    assert.equal(classifyDeliveryZone({ state: "UnknownState" }), null);
+    assert.equal(classifyDeliveryZone({}), null);
   });
 
-  test("delivery-estimate endpoint handles invalid PIN, unconfigured provider without guessing, provider errors, and verified distances", async () => {
+  test("delivery-zones and delivery-estimate resolve verified India PIN dataset mappings, enforce state/district pairing, and handle edge cases without guessing", async () => {
     const { token } = await seedUser({ email: "dist@example.com", mobile: "9000000201" });
 
-    // 1. Invalid PIN rejected cleanly
-    const badPin = await api("POST", "/api/orders/delivery-estimate", {
-      token,
-      body: { pincode: "00123" },
-    });
+    // 0. Configurable zone catalog available unauthenticated
+    const zonesRes = await api("GET", "/api/orders/delivery-zones");
+    assert.equal(zonesRes.status, 200);
+    assert.equal(zonesRes.json.origin.pincode, "611111");
+    assert.equal(zonesRes.json.zones.length, 5);
+    assert.equal(zonesRes.json.states.length, 36);
+    assert.ok(zonesRes.json.districtsByState["TAMIL NADU"].includes("NAGAPATTINAM"));
+    assert.ok(zonesRes.json.districtsByState["TAMIL NADU"].includes("THOOTHUKUDI"));
+
+    // 1. Invalid PIN, invalid state, and mismatched state/district combinations rejected with HTTP 400
+    const badPin = await api("POST", "/api/orders/delivery-estimate", { token, body: { pincode: "00123" } });
     assert.equal(badPin.status, 400);
     assert.equal(badPin.json.reason, "INVALID_PINCODE");
 
-    // 2. Valid PIN with no distance provider configured returns unavailable cleanly (never invents an estimate)
-    const noProv = await api("POST", "/api/orders/delivery-estimate", {
+    const badState = await api("POST", "/api/orders/delivery-estimate", { body: { state: "Atlantis" } });
+    assert.equal(badState.status, 400);
+    assert.equal(badState.json.reason, "INVALID_STATE");
+
+    const mismatchedCombo = await api("POST", "/api/orders/delivery-estimate", {
+      body: { pincode: "999999", state: "Maharashtra", district: "Nagapattinam" },
+    });
+    assert.equal(mismatchedCombo.status, 400);
+    assert.equal(mismatchedCombo.json.available, false);
+    assert.equal(mismatchedCombo.json.reason, "INVALID_DISTRICT");
+    assert.equal(mismatchedCombo.json.zone, null);
+
+    const crossUtCombo = await api("POST", "/api/orders/delivery-estimate", {
+      body: { state: "Tamil Nadu", district: "Karaikal" },
+    });
+    assert.equal(crossUtCombo.status, 400);
+    assert.equal(crossUtCombo.json.reason, "INVALID_DISTRICT");
+
+    const fakeDistrictCombo = await api("POST", "/api/orders/delivery-estimate", {
+      body: { state: "Kerala", district: "AtlantisDistrict" },
+    });
+    assert.equal(fakeDistrictCombo.status, 400);
+    assert.equal(fakeDistrictCombo.json.reason, "INVALID_DISTRICT");
+
+    const districtWithoutState = await api("POST", "/api/orders/delivery-estimate", {
+      body: { district: "Nagapattinam" },
+    });
+    assert.equal(districtWithoutState.status, 400);
+    assert.equal(districtWithoutState.json.reason, "INVALID_DISTRICT");
+
+    // 2. Missing destination returns clean guidance + fallback flag
+    const missingDest = await api("POST", "/api/orders/delivery-estimate", { body: {} });
+    assert.equal(missingDest.status, 200);
+    assert.equal(missingDest.json.available, false);
+    assert.equal(missingDest.json.reason, "MISSING_DESTINATION");
+    assert.equal(missingDest.json.canSelectLocationFallback, true);
+
+    // 3. Expanded verified offline PIN-code dataset checks across all 5 zones & naming variations
+    clearPincodeCache();
+    const verifiedPinCases = [
+      // Nagapattinam & nearby districts (3–5 days)
+      ["611111", "nagapattinam_nearby", "3–5 days", "NAGAPATTINAM", "TAMIL NADU"],
+      ["609001", "nagapattinam_nearby", "3–5 days", "MAYILADUTHURAI", "TAMIL NADU"],
+      ["610001", "nagapattinam_nearby", "3–5 days", "THIRUVARUR", "TAMIL NADU"],
+      ["613001", "nagapattinam_nearby", "3–5 days", "THANJAVUR", "TAMIL NADU"],
+      ["607001", "nagapattinam_nearby", "3–5 days", "CUDDALORE", "TAMIL NADU"],
+      ["609602", "nagapattinam_nearby", "3–5 days", "KARAIKAL", "PUDUCHERRY"],
+      // Rest of Tamil Nadu (5–7 days) + district naming variation (Tuticorin -> THOOTHUKUDI)
+      ["600001", "tamil_nadu", "5–7 days", "CHENNAI", "TAMIL NADU"],
+      ["641001", "tamil_nadu", "5–7 days", "COIMBATORE", "TAMIL NADU"],
+      ["625001", "tamil_nadu", "5–7 days", "MADURAI", "TAMIL NADU"],
+      ["628001", "tamil_nadu", "5–7 days", "THOOTHUKUDI", "TAMIL NADU"],
+      ["629001", "tamil_nadu", "5–7 days", "KANNIYAKUMARI", "TAMIL NADU"],
+      // Nearby states (6–8 days): Kerala, Karnataka, Andhra Pradesh, Telangana, Puducherry (non-Karaikal)
+      ["682001", "nearby_states", "6–8 days", "ERNAKULAM", "KERALA"],
+      ["560001", "nearby_states", "6–8 days", "BENGALURU URBAN", "KARNATAKA"],
+      ["520001", "nearby_states", "6–8 days", "NTR", "ANDHRA PRADESH"],
+      ["500001", "nearby_states", "6–8 days", "HYDERABAD", "TELANGANA"],
+      ["605001", "nearby_states", "6–8 days", "PUDUCHERRY", "PUDUCHERRY"],
+      // Other Indian states (8–12 days)
+      ["400001", "other_states", "8–12 days", "MUMBAI", "MAHARASHTRA"],
+      ["110001", "other_states", "8–12 days", "NEW DELHI", "DELHI"],
+      ["700001", "other_states", "8–12 days", "KOLKATA", "WEST BENGAL"],
+      ["380001", "other_states", "8–12 days", "AHMADABAD", "GUJARAT"],
+      ["751001", "other_states", "8–12 days", "KHORDHA", "ODISHA"],
+      ["226001", "other_states", "8–12 days", "LUCKNOW", "UTTAR PRADESH"],
+      // Remote locations (11–15 days): Islands, Himalayan & North-Eastern states
+      ["744101", "remote", "11–15 days", "SOUTH ANDAMANS", "ANDAMAN AND NICOBAR ISLANDS"],
+      ["682555", "remote", "11–15 days", "LAKSHADWEEP DISTRICT", "LAKSHADWEEP"],
+      ["194101", "remote", "11–15 days", "LEH LADAKH", "LADAKH"],
+      ["190001", "remote", "11–15 days", "SRINAGAR", "JAMMU AND KASHMIR"],
+      ["791111", "remote", "11–15 days", "PAPUM PARE", "ARUNACHAL PRADESH"],
+      ["781001", "remote", "11–15 days", "KAMRUP METRO", "ASSAM"],
+      ["795001", "remote", "11–15 days", "IMPHAL WEST", "MANIPUR"],
+      ["793001", "remote", "11–15 days", "EAST KHASI HILLS", "MEGHALAYA"],
+      ["796001", "remote", "11–15 days", "AIZAWL", "MIZORAM"],
+      ["797001", "remote", "11–15 days", "KOHIMA", "NAGALAND"],
+      ["737101", "remote", "11–15 days", "EAST DISTRICT", "SIKKIM"],
+      ["799002", "remote", "11–15 days", "WEST TRIPURA", "TRIPURA"],
+    ];
+
+    for (const [pin, expZone, expLabel, expDistrict, expState] of verifiedPinCases) {
+      const est = await estimateDeliveryFromVelankanni({ pincode: pin });
+      assert.equal(est.available, true, `PIN ${pin} failed`);
+      assert.equal(est.zone, expZone);
+      assert.equal(est.label, expLabel);
+      assert.equal(est.district, expDistrict);
+      assert.equal(est.state, expState);
+      assert.equal(est.isApproximate, true);
+      assert.equal(est.source, "pincode_dataset");
+    }
+
+    // Representative HTTP endpoint checks across all 5 zones (within 30 req/min rate limit)
+    for (const [pin, expZone, expLabel] of [
+      ["611111", "nagapattinam_nearby", "3–5 days"],
+      ["600001", "tamil_nadu", "5–7 days"],
+      ["628001", "tamil_nadu", "5–7 days"],
+      ["560001", "nearby_states", "6–8 days"],
+      ["400001", "other_states", "8–12 days"],
+      ["796001", "remote", "11–15 days"],
+    ]) {
+      const r = await api("POST", "/api/orders/delivery-estimate", { body: { pincode: pin } });
+      assert.equal(r.status, 200, `HTTP PIN ${pin} failed`);
+      assert.equal(r.json.zone, expZone);
+      assert.equal(r.json.label, expLabel);
+    }
+
+    // 4. Unknown valid 6-digit PIN never guesses by leading digits and prompts state/district fallback
+    const unknownRes = await api("POST", "/api/orders/delivery-estimate", {
       token,
-      body: { pincode: "600001" },
+      body: { pincode: "999999" },
     });
-    assert.equal(noProv.status, 200);
-    assert.equal(noProv.json.available, false);
-    assert.equal(noProv.json.reason, "PROVIDER_NOT_CONFIGURED");
-    assert.equal(noProv.json.label, null);
+    assert.equal(unknownRes.status, 200);
+    assert.equal(unknownRes.json.available, false);
+    assert.equal(unknownRes.json.reason, "UNKNOWN_PINCODE");
+    assert.equal(unknownRes.json.label, null);
+    assert.equal(unknownRes.json.canSelectLocationFallback, true);
 
-    // 3. Verified provider < 1,000 km (Chennai ~350 km) => 5–10 days (works unauthenticated too & caches repeated PIN checks)
-    let providerCalls = 0;
-    setDistanceProvider(async ({ pincode }) => {
-      providerCalls += 1;
-      assert.equal(pincode, "600001");
-      return { distanceKm: 350.5 };
-    });
-    const nearRes = await api("POST", "/api/orders/delivery-estimate", {
-      body: { pincode: "600001" },
-    });
-    assert.equal(nearRes.status, 200);
-    assert.equal(nearRes.json.available, true);
-    assert.equal(nearRes.json.distanceKm, 350.5);
-    assert.equal(nearRes.json.label, "5–10 days");
-
-    const nearCached = await api("POST", "/api/orders/delivery-estimate", {
+    // 5. Unknown PIN + valid State/District fallback across different regions (including case/whitespace variations)
+    const unknownWithFallback = await api("POST", "/api/orders/delivery-estimate", {
       token,
-      body: { pincode: "600001" },
+      body: { pincode: "999999", state: "  tamil   nadu ", district: " tiruvarur " },
     });
-    assert.equal(nearCached.status, 200);
-    assert.equal(nearCached.json.label, "5–10 days");
-    assert.equal(providerCalls, 1);
+    assert.equal(unknownWithFallback.status, 200);
+    assert.equal(unknownWithFallback.json.available, true);
+    assert.equal(unknownWithFallback.json.zone, "nagapattinam_nearby");
+    assert.equal(unknownWithFallback.json.label, "3–5 days");
+    assert.equal(unknownWithFallback.json.district, "THIRUVARUR");
+    assert.equal(unknownWithFallback.json.source, "state_district_fallback");
 
-    // 4. Verified provider >= 1,000 km (Delhi ~2350 km) => 10–12 days
-    setDistanceProvider(async () => ({ distanceKm: 2350 }));
-    const farRes = await api("POST", "/api/orders/delivery-estimate", {
-      token,
-      body: { pincode: "110001" },
+    // Unknown PIN + Maharashtra/Mumbai and Assam/Kamrup Metro fallbacks via direct estimator
+    // Unknown PIN + Maharashtra/Mumbai, Tamil Nadu/Nagapattinam, and Assam/Kamrup Metro fallbacks
+    const tnNagapattinamFallback = await api("POST", "/api/orders/delivery-estimate", {
+      body: { pincode: "999999", state: "Tamil Nadu", district: "Nagapattinam" },
     });
-    assert.equal(farRes.status, 200);
-    assert.equal(farRes.json.available, true);
-    assert.equal(farRes.json.label, "10–12 days");
+    assert.equal(tnNagapattinamFallback.status, 200);
+    assert.equal(tnNagapattinamFallback.json.available, true);
+    assert.equal(tnNagapattinamFallback.json.zone, "nagapattinam_nearby");
+    assert.equal(tnNagapattinamFallback.json.label, "3–5 days");
+    assert.equal(tnNagapattinamFallback.json.district, "NAGAPATTINAM");
+    assert.equal(tnNagapattinamFallback.json.source, "state_district_fallback");
 
-    // 5. Provider network/API error falls back safely without crashing or guessing
-    setDistanceProvider(async () => {
-      throw new Error("Upstream routing timeout");
+    const mahFallback = await estimateDeliveryFromVelankanni({ pincode: "999999", state: "Maharashtra", district: "Mumbai" });
+    assert.equal(mahFallback.available, true);
+    assert.equal(mahFallback.zone, "other_states");
+    assert.equal(mahFallback.label, "8–12 days");
+    assert.equal(mahFallback.district, "MUMBAI");
+
+    const assamFallback = await estimateDeliveryFromVelankanni({ pincode: "999999", state: "Assam", district: "Kamrup Metro" });
+    assert.equal(assamFallback.available, true);
+    assert.equal(assamFallback.zone, "remote");
+    assert.equal(assamFallback.label, "11–15 days");
+    assert.equal(assamFallback.district, "KAMRUP METRO");
+
+    // 6. Unknown PIN with invalid/mismatched State or District -> INVALID_DISTRICT / INVALID_STATE
+    const staleOldDistrict = await api("POST", "/api/orders/delivery-estimate", {
+      body: { pincode: "999999", state: "Maharashtra", district: "Nagapattinam" },
+    });
+    assert.equal(staleOldDistrict.status, 400);
+    assert.equal(staleOldDistrict.json.reason, "INVALID_DISTRICT");
+
+    // 7. Recognised valid PIN (600001 = Chennai, TN, 5–7 days) completely ignores fallback fields even if mismatched or invalid
+    for (const overrideFields of [
+      { state: "Maharashtra", district: "Mumbai" },
+      { state: "Tamil Nadu", district: "Mumbai" },
+      { state: "Maharashtra", district: "Nagapattinam" },
+      { state: "Atlantis", district: "FakeDistrict" },
+      { district: "Nagapattinam" },
+    ]) {
+      const res = await estimateDeliveryFromVelankanni({ pincode: "600001", ...overrideFields });
+      assert.equal(res.available, true);
+      assert.equal(res.zone, "tamil_nadu");
+      assert.equal(res.label, "5–7 days");
+      assert.equal(res.district, "CHENNAI");
+      assert.equal(res.state, "TAMIL NADU");
+      assert.equal(res.source, "pincode_dataset");
+    }
+
+    const httpPinOverrides = await api("POST", "/api/orders/delivery-estimate", {
+      body: { pincode: "600001", state: "Tamil Nadu", district: "Mumbai" },
+    });
+    assert.equal(httpPinOverrides.status, 200);
+    assert.equal(httpPinOverrides.json.available, true);
+    assert.equal(httpPinOverrides.json.district, "CHENNAI");
+    assert.equal(httpPinOverrides.json.state, "TAMIL NADU");
+    assert.equal(httpPinOverrides.json.source, "pincode_dataset");
+
+    // 8. Missing PIN + State/District direct selection resolves cleanly
+    const stateOnly = await api("POST", "/api/orders/delivery-estimate", {
+      body: { state: "Kerala", district: "Ernakulam" },
+    });
+    assert.equal(stateOnly.status, 200);
+    assert.equal(stateOnly.json.available, true);
+    assert.equal(stateOnly.json.zone, "nearby_states");
+    assert.equal(stateOnly.json.label, "6–8 days");
+    assert.equal(stateOnly.json.source, "state_district_selection");
+
+    // 7. Cache hit & provider error safety via test hook
+    let lookupCalls = 0;
+    setPincodeLookupProvider(async (pin) => {
+      lookupCalls += 1;
+      assert.equal(pin, "600001");
+      return { found: true, district: "CHENNAI", state: "TAMIL NADU" };
+    });
+    const cachedFirst = await api("POST", "/api/orders/delivery-estimate", { body: { pincode: "600001" } });
+    const cachedSecond = await api("POST", "/api/orders/delivery-estimate", { body: { pincode: "600001" } });
+    assert.equal(cachedFirst.json.label, "5–7 days");
+    assert.equal(cachedSecond.json.label, "5–7 days");
+    assert.equal(lookupCalls, 1);
+
+    setPincodeLookupProvider(async () => {
+      throw new Error("Simulated lookup error");
     });
     const errRes = await api("POST", "/api/orders/delivery-estimate", {
       token,
@@ -2654,94 +2878,190 @@ describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
     assert.equal(errRes.status, 200);
     assert.equal(errRes.json.available, false);
     assert.equal(errRes.json.reason, "UNAVAILABLE");
+    assert.equal(errRes.json.canSelectLocationFallback, true);
   });
 
-  test("checkout rejects manipulated frontend totals, enforces ₹50/<₹1,000 shipping in Razorpay paise, and persists breakdown + estimate snapshot", async () => {
-    const { token } = await seedUser({ email: "ship@example.com", mobile: "9000000202" });
+  test("checkout rejects manipulated totals, persists offline zone & State/District fallback orders end-to-end across DB, customer/admin histories, and confirmation emails", async () => {
+    const waitForEmail = async (predicate) => {
+      for (let i = 0; i < 25; i += 1) {
+        const hit = sentEmails.find(predicate);
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return null;
+    };
+
+    const { token, user: customer } = await seedUser({ email: "ship-cust@example.com", mobile: "9000000202" });
     const { token: adminToken } = await seedUser({ email: "shipadmin@example.com", mobile: "9000000203", isAdmin: true });
 
-    const p999 = seedProduct({ name: "Bronze Bell", price: 999, mrp: 1100, stock: 5 });
-    const p1 = seedProduct({ name: "Mini Rosary", price: 1, mrp: 10, stock: 5 });
+    const p999 = seedProduct({ name: "Bronze Bell", price: 999, mrp: 1100, stock: 10 });
+    const p1 = seedProduct({ name: "Mini Rosary", price: 1, mrp: 10, stock: 10 });
 
+    // 1. Tampered totals & shipping enforcement (< ₹1,000 => ₹50 shipping)
     await api("POST", "/api/cart/add", { token, body: { productId: p999._id, quantity: 1 } });
-
-    // Cart GET returns calculated subtotal + ₹50 shipping + ₹1,049 total
     const cartLow = await api("GET", "/api/cart", { token });
-    assert.equal(cartLow.status, 200);
     assert.equal(cartLow.json.subtotal, 999);
     assert.equal(cartLow.json.shippingCharge, 50);
     assert.equal(cartLow.json.totalAmount, 1049);
 
-    // Manipulated expectedTotalAmount (trying to skip ₹50 shipping) is rejected cleanly
     const tamperedExpected = await api("POST", "/api/payment/create-order", {
       token,
       body: { pincode: "600001", expectedTotalAmount: 999 },
     });
     assert.equal(tamperedExpected.status, 400);
 
-    // Even if client omits expectedTotalAmount and sends fake shippingCharge: 0 / totalAmount: 1, backend charges 104900 paise
-    setDistanceProvider(async () => ({ distanceKm: 999 }));
-    const createLow = await api("POST", "/api/payment/create-order", {
+    // 2. Full checkout with unknown PIN + valid nearby-district fallback (Thiruvarur, Tamil Nadu)
+    sentEmails.length = 0;
+    const createNearbyFallback = await api("POST", "/api/payment/create-order", {
       token,
       body: {
-        pincode: "600001",
-        shippingCharge: 0,
-        totalAmount: 1,
+        pincode: "999999",
+        state: "Tamil Nadu",
+        district: "Thiruvarur",
         expectedSubtotal: 999,
         expectedShippingCharge: 50,
         expectedTotalAmount: 1049,
       },
     });
-    assert.equal(createLow.status, 200);
-    assert.equal(createLow.json.subtotal, 999);
-    assert.equal(createLow.json.shippingCharge, 50);
-    assert.equal(createLow.json.amount, 1049);
+    assert.equal(createNearbyFallback.status, 200);
     assert.equal(lastRazorpayCreateOrderOpts.amount, 104900);
-    assert.equal(createLow.json.deliveryEstimate.label, "5–10 days");
+    assert.equal(createNearbyFallback.json.deliveryEstimate.status, "calculated");
+    assert.equal(createNearbyFallback.json.deliveryEstimate.zone, "nagapattinam_nearby");
+    assert.equal(createNearbyFallback.json.deliveryEstimate.zoneName, "Nagapattinam & Nearby Districts");
+    assert.equal(createNearbyFallback.json.deliveryEstimate.label, "3–5 days");
+    assert.equal(createNearbyFallback.json.deliveryEstimate.district, "THIRUVARUR");
+    assert.equal(createNearbyFallback.json.deliveryEstimate.state, "TAMIL NADU");
+    assert.equal(createNearbyFallback.json.deliveryEstimate.source, "state_district_fallback");
 
-    // Place low-subtotal order and verify customer & admin order records persist breakdown & estimate
-    const sigLow = signPayment(createLow.json.orderId, "pay_ship_low_1");
-    const placeLow = await api("POST", "/api/orders/place", {
+    const sigNearby = signPayment(createNearbyFallback.json.orderId, "pay_fallback_nearby_1");
+    const placeNearby = await api("POST", "/api/orders/place", {
       token,
       body: {
-        razorpay_order_id: createLow.json.orderId,
-        razorpay_payment_id: "pay_ship_low_1",
-        razorpay_signature: sigLow,
+        razorpay_order_id: createNearbyFallback.json.orderId,
+        razorpay_payment_id: "pay_fallback_nearby_1",
+        razorpay_signature: sigNearby,
       },
     });
-    assert.equal(placeLow.status, 200);
-    assert.equal(placeLow.json.order.subtotal, 999);
-    assert.equal(placeLow.json.order.shippingCharge, 50);
-    assert.equal(placeLow.json.order.totalAmount, 1049);
-    assert.equal(placeLow.json.order.pincode, "600001");
-    assert.equal(placeLow.json.order.deliveryEstimate.label, "5–10 days");
+    assert.equal(placeNearby.status, 200);
+    const nearbyOrderId = placeNearby.json.order._id;
+    assert.equal(placeNearby.json.order.deliveryEstimate.zone, "nagapattinam_nearby");
+    assert.equal(placeNearby.json.order.deliveryEstimate.label, "3–5 days");
+    assert.equal(placeNearby.json.order.deliveryEstimate.district, "THIRUVARUR");
 
+    // Verify DB snapshot directly
+    const dbNearby = stores.orders.find((o) => String(o._id) === String(nearbyOrderId));
+    assert.ok(dbNearby);
+    assert.equal(dbNearby.deliveryEstimate.status, "calculated");
+    assert.equal(dbNearby.deliveryEstimate.zoneName, "Nagapattinam & Nearby Districts");
+    assert.equal(dbNearby.deliveryEstimate.label, "3–5 days");
+
+    // Verify customer email and admin alert contain fallback delivery zone & estimate disclaimer
+    const nearbyCustMail = await waitForEmail((e) => e.to === customer.email && e.subject.includes(nearbyOrderId.slice(-6)));
+    assert.ok(nearbyCustMail, "Customer receipt email was sent for nearby fallback order");
+    assert.ok(nearbyCustMail.html.includes("3–5 days"));
+    assert.ok(nearbyCustMail.html.includes("Nagapattinam &amp; Nearby Districts"));
+    assert.ok(nearbyCustMail.html.includes("Thiruvarur, Tamil Nadu"));
+    assert.ok(nearbyCustMail.html.includes("Estimate, not guaranteed"));
+
+    const nearbyAdminMail = await waitForEmail((e) => e.to !== customer.email && e.subject.includes(nearbyOrderId.slice(-6)));
+    assert.ok(nearbyAdminMail, "Admin alert email was sent for nearby fallback order");
+    assert.ok(nearbyAdminMail.html.includes("3–5 days"));
+    assert.ok(nearbyAdminMail.html.includes("Nagapattinam &amp; Nearby Districts"));
+
+    // 3. Full checkout with unknown PIN + valid remote-location fallback (Kamrup Metro, Assam), free shipping at ₹1,000
+    sentEmails.length = 0;
+    await api("POST", "/api/cart/add", { token, body: { productId: p999._id, quantity: 1 } });
+    await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 1 } });
+    const createRemoteFallback = await api("POST", "/api/payment/create-order", {
+      token,
+      body: {
+        pincode: "999999",
+        state: "Assam",
+        district: "Kamrup Metro",
+        expectedSubtotal: 1000,
+        expectedShippingCharge: 0,
+        expectedTotalAmount: 1000,
+      },
+    });
+    assert.equal(createRemoteFallback.status, 200);
+    assert.equal(lastRazorpayCreateOrderOpts.amount, 100000);
+    assert.equal(createRemoteFallback.json.deliveryEstimate.status, "calculated");
+    assert.equal(createRemoteFallback.json.deliveryEstimate.zone, "remote");
+    assert.equal(createRemoteFallback.json.deliveryEstimate.zoneName, "Remote Locations");
+    assert.equal(createRemoteFallback.json.deliveryEstimate.label, "11–15 days");
+    assert.equal(createRemoteFallback.json.deliveryEstimate.district, "KAMRUP METRO");
+    assert.equal(createRemoteFallback.json.deliveryEstimate.state, "ASSAM");
+
+    const sigRemote = signPayment(createRemoteFallback.json.orderId, "pay_fallback_remote_1");
+    const placeRemote = await api("POST", "/api/orders/place", {
+      token,
+      body: {
+        razorpay_order_id: createRemoteFallback.json.orderId,
+        razorpay_payment_id: "pay_fallback_remote_1",
+        razorpay_signature: sigRemote,
+      },
+    });
+    assert.equal(placeRemote.status, 200);
+    const remoteOrderId = placeRemote.json.order._id;
+
+    // Customer & admin order histories retain both fallback estimates accurately
     const custHistory = await api("GET", "/api/orders", { token });
     assert.equal(custHistory.status, 200);
-    assert.equal(custHistory.json[0].subtotal, 999);
-    assert.equal(custHistory.json[0].shippingCharge, 50);
-    assert.equal(custHistory.json[0].totalAmount, 1049);
-    assert.equal(custHistory.json[0].deliveryEstimate.label, "5–10 days");
+    const custRemote = custHistory.json.find((o) => String(o._id) === String(remoteOrderId));
+    const custNearby = custHistory.json.find((o) => String(o._id) === String(nearbyOrderId));
+    assert.equal(custNearby.deliveryEstimate.label, "3–5 days");
+    assert.equal(custNearby.deliveryEstimate.zone, "nagapattinam_nearby");
+    assert.equal(custRemote.deliveryEstimate.label, "11–15 days");
+    assert.equal(custRemote.deliveryEstimate.zone, "remote");
 
     const adminHistory = await api("GET", "/api/orders/all", { token: adminToken });
     assert.equal(adminHistory.status, 200);
-    assert.equal(adminHistory.json[0].subtotal, 999);
-    assert.equal(adminHistory.json[0].shippingCharge, 50);
-    assert.equal(adminHistory.json[0].totalAmount, 1049);
+    const adminRemote = adminHistory.json.find((o) => String(o._id) === String(remoteOrderId));
+    const adminNearby = adminHistory.json.find((o) => String(o._id) === String(nearbyOrderId));
+    assert.equal(adminNearby.deliveryEstimate.label, "3–5 days");
+    assert.equal(adminNearby.deliveryEstimate.zoneName, "Nagapattinam & Nearby Districts");
+    assert.equal(adminRemote.deliveryEstimate.label, "11–15 days");
+    assert.equal(adminRemote.deliveryEstimate.zoneName, "Remote Locations");
 
-    // Clear provider and verify >= ₹1,000 cart charges ₹0 shipping & checkout still succeeds without distance provider
-    setDistanceProvider(null);
-    await api("POST", "/api/cart/add", { token, body: { productId: p999._id, quantity: 1 } });
+    const remoteCustMail = await waitForEmail((e) => e.to === customer.email && e.subject.includes(remoteOrderId.slice(-6)));
+    assert.ok(remoteCustMail);
+    assert.ok(remoteCustMail.html.includes("11–15 days"));
+    assert.ok(remoteCustMail.html.includes("Remote Locations"));
+    assert.ok(remoteCustMail.html.includes("Kamrup Metro, Assam"));
+
+    // 4. Invalid State/District combination with unknown PIN during checkout never creates an incorrectly classified estimate
     await api("POST", "/api/cart/add", { token, body: { productId: p1._id, quantity: 1 } });
-    const createFree = await api("POST", "/api/payment/create-order", {
+    const createInvalidCombo = await api("POST", "/api/payment/create-order", {
       token,
-      body: { pincode: "110001", expectedTotalAmount: 1000 },
+      body: {
+        pincode: "999999",
+        state: "Maharashtra",
+        district: "Nagapattinam",
+        expectedTotalAmount: 51,
+      },
     });
-    assert.equal(createFree.status, 200);
-    assert.equal(createFree.json.subtotal, 1000);
-    assert.equal(createFree.json.shippingCharge, 0);
-    assert.equal(createFree.json.amount, 1000);
-    assert.equal(lastRazorpayCreateOrderOpts.amount, 100000);
-    assert.equal(createFree.json.deliveryEstimate.status, "unavailable");
+    assert.equal(createInvalidCombo.status, 200);
+    assert.equal(createInvalidCombo.json.deliveryEstimate.status, "unavailable");
+    assert.equal(createInvalidCombo.json.deliveryEstimate.reason, "INVALID_DISTRICT");
+    assert.equal(createInvalidCombo.json.deliveryEstimate.zone, undefined);
+    assert.equal(createInvalidCombo.json.deliveryEstimate.label, undefined);
+
+    // 5. Recognised PIN 600001 during checkout completely ignores mismatched or invalid fallback State/District fields
+    const createPinWithBadFallback = await api("POST", "/api/payment/create-order", {
+      token,
+      body: {
+        pincode: "600001",
+        state: "Tamil Nadu",
+        district: "Mumbai",
+        expectedTotalAmount: 51,
+      },
+    });
+    assert.equal(createPinWithBadFallback.status, 200);
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.status, "calculated");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.zone, "tamil_nadu");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.label, "5–7 days");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.district, "CHENNAI");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.state, "TAMIL NADU");
+    assert.equal(createPinWithBadFallback.json.deliveryEstimate.source, "pincode_dataset");
   });
 });

@@ -84,12 +84,20 @@ router.post("/create-order", protect, async (req, res) => {
     const {
       deliveryInstructions,
       pincode,
+      state,
+      district,
       expectedSubtotal,
       expectedShippingCharge,
       expectedTotalAmount,
     } = req.body || {};
     if (deliveryInstructions !== undefined && typeof deliveryInstructions !== "string") {
       return res.status(400).json({ message: "Invalid delivery instructions" });
+    }
+    if (state !== undefined && state !== null && typeof state !== "string") {
+      return res.status(400).json({ message: "Invalid delivery state" });
+    }
+    if (district !== undefined && district !== null && typeof district !== "string") {
+      return res.status(400).json({ message: "Invalid delivery district" });
     }
     const cleanInstructions = typeof deliveryInstructions === "string" ? deliveryInstructions.trim().slice(0, 500) : "";
 
@@ -137,12 +145,21 @@ router.post("/create-order", protect, async (req, res) => {
     const estimateResult = await estimateDeliveryFromVelankanni({
       pincode: resolvedPincode,
       address: req.user.address,
+      state: typeof state === "string" ? state : "",
+      district: typeof district === "string" ? district : "",
     });
     const deliveryEstimate = {
       status: estimateResult.available ? "calculated" : "unavailable",
       label: estimateResult.label || undefined,
+      zone: estimateResult.zone || undefined,
+      zoneName: estimateResult.zoneName || undefined,
       band: estimateResult.band || undefined,
-      distanceKm: typeof estimateResult.distanceKm === "number" ? estimateResult.distanceKm : undefined,
+      district: estimateResult.district || undefined,
+      state: estimateResult.state || undefined,
+      minDays: typeof estimateResult.minDays === "number" ? estimateResult.minDays : undefined,
+      maxDays: typeof estimateResult.maxDays === "number" ? estimateResult.maxDays : undefined,
+      source: estimateResult.source || undefined,
+      isApproximate: typeof estimateResult.isApproximate === "boolean" ? estimateResult.isApproximate : true,
       origin: estimateResult.origin,
       reason: estimateResult.reason || undefined,
       message: estimateResult.message,

@@ -29,7 +29,7 @@ const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => {
 
 
 const { getAdminEmails } = require("../config/adminEmails");
-const { estimateDeliveryFromVelankanni } = require("../utils/deliveryEstimator");
+const { estimateDeliveryFromVelankanni, getDeliveryZoneCatalog } = require("../utils/deliveryEstimator");
 const rateLimit = require("express-rate-limit");
 
 const deliveryEstimateLimiter = rateLimit({
@@ -42,22 +42,43 @@ const deliveryEstimateLimiter = rateLimit({
 });
 
 /* ======================================================
-      0️⃣  DELIVERY TIMEFRAME ESTIMATE (PRODUCT & CHECKOUT)
+      0️⃣  DELIVERY ZONES & TIMEFRAME ESTIMATE (OFFLINE)
    ====================================================== */
+router.get("/delivery-zones", (_req, res) => {
+  try {
+    res.json(getDeliveryZoneCatalog());
+  } catch (error) {
+    console.error("Delivery zone catalog error:", error);
+    res.status(500).json({ message: "Failed to load delivery zone catalog" });
+  }
+});
+
 router.post("/delivery-estimate", deliveryEstimateLimiter, async (req, res) => {
   try {
-    const { pincode, address } = req.body || {};
+    const { pincode, address, state, district } = req.body || {};
     if (pincode !== undefined && pincode !== null && typeof pincode !== "string" && typeof pincode !== "number") {
       return res.status(400).json({ message: "Invalid PIN code format" });
     }
     if (address !== undefined && typeof address !== "string") {
       return res.status(400).json({ message: "Invalid delivery address" });
     }
+    if (state !== undefined && state !== null && typeof state !== "string") {
+      return res.status(400).json({ message: "Invalid state selection" });
+    }
+    if (district !== undefined && district !== null && typeof district !== "string") {
+      return res.status(400).json({ message: "Invalid district selection" });
+    }
     const result = await estimateDeliveryFromVelankanni({
       pincode,
       address: typeof address === "string" ? address : "",
+      state: typeof state === "string" ? state : "",
+      district: typeof district === "string" ? district : "",
     });
-    if (result.reason === "INVALID_PINCODE") {
+    if (
+      result.reason === "INVALID_PINCODE" ||
+      result.reason === "INVALID_STATE" ||
+      result.reason === "INVALID_DISTRICT"
+    ) {
       return res.status(400).json(result);
     }
     res.json(result);
