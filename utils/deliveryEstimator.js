@@ -430,7 +430,7 @@ const buildUnavailableResult = ({
   canSelectLocationFallback,
   message:
     message ||
-    "Delivery timeframe is currently unavailable for this location. You may still continue checkout, or select a valid State & District to view an estimated timeframe.",
+    "Delivery estimate unavailable for this location. You may still continue checkout without an estimate, or select a valid State & District.",
 });
 
 const buildCalculatedResult = ({ zoneInfo, pincode = "", source = "pincode_dataset" }) => {
@@ -514,7 +514,7 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
   const rawDistrict = typeof district === "string" ? district.trim() : "";
 
   let validatedFallback = null;
-  if (rawState || rawDistrict) {
+  if (rawState) {
     validatedFallback = validateStateDistrict({ state: rawState, district: rawDistrict });
     if (!validatedFallback.valid) {
       return buildUnavailableResult({
@@ -526,6 +526,15 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
         message: validatedFallback.message,
       });
     }
+  } else if (rawDistrict && !cleanPincode) {
+    return buildUnavailableResult({
+      pincode: "",
+      district: null,
+      state: null,
+      reason: "INVALID_DISTRICT",
+      canSelectLocationFallback: true,
+      message: "Please select your state before specifying a district so your delivery zone can be verified.",
+    });
   }
 
   if (!cleanPincode) {
@@ -542,13 +551,14 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
       pincode: "",
       reason: "MISSING_DESTINATION",
       canSelectLocationFallback: true,
-      message: "Enter a 6-digit Indian PIN code or select your state and district to see an estimated delivery timeframe.",
+      message: "Delivery estimate unavailable. Enter a 6-digit Indian PIN code or select your state and district, or continue checkout without an estimate.",
     });
   }
 
   try {
     const lookup = await lookupPincodeOffline(cleanPincode);
     if (lookup && lookup.found) {
+      // Recognised offline PIN data is authoritative and never overridden by customer-selected fallback fields
       const zoneInfo = classifyDeliveryZone({ state: lookup.state, district: lookup.district });
       if (zoneInfo) {
         return buildCalculatedResult({ zoneInfo, pincode: cleanPincode, source: "pincode_dataset" });
@@ -557,7 +567,18 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
         pincode: cleanPincode,
         reason: "UNAVAILABLE",
         canSelectLocationFallback: true,
-        message: `Location details for PIN code ${cleanPincode} could not be verified in our offline dataset. Please select a valid state and district, or continue checkout without an estimate.`,
+        message: `Delivery estimate unavailable: location details for PIN code ${cleanPincode} could not be verified. Select a valid state and district, or continue checkout without an estimate.`,
+      });
+    }
+
+    if (rawDistrict && !rawState) {
+      return buildUnavailableResult({
+        pincode: cleanPincode,
+        district: null,
+        state: null,
+        reason: "INVALID_DISTRICT",
+        canSelectLocationFallback: true,
+        message: "Please select your state before specifying a district so your delivery zone can be verified.",
       });
     }
 
@@ -578,8 +599,8 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
     const reason = lookup?.reason || "UNKNOWN_PINCODE";
     const message =
       reason === "UNKNOWN_PINCODE"
-        ? `PIN code ${cleanPincode} was not found in our offline postal dataset. Please select your state and district below to check delivery availability, or continue checkout without an estimate.`
-        : "Offline PIN-code lookup failed for this address. You may select a valid state and district, or continue checkout without an estimate.";
+        ? `Delivery estimate unavailable automatically because PIN code ${cleanPincode} was not found in our offline dataset. Select your State and District below, or continue checkout without an estimate.`
+        : "Delivery estimate unavailable from offline PIN lookup. Select a valid State and District, or continue checkout without an estimate.";
 
     return buildUnavailableResult({
       pincode: cleanPincode,
