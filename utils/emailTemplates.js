@@ -15,6 +15,21 @@ const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (char) => {
   }
 });
 
+const formatEstimateEmailText = (estimate) => {
+  const rawLabel = typeof estimate?.label === "string" ? estimate.label.trim() : "";
+  if (!rawLabel) return "";
+  const zoneName = typeof estimate?.zoneName === "string" ? estimate.zoneName.trim() : "";
+  const toTitle = (v) =>
+    typeof v === "string"
+      ? v.trim().toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase())
+      : "";
+  const locationText = [toTitle(estimate?.district || ""), toTitle(estimate?.state || "")]
+    .filter(Boolean)
+    .join(", ");
+  const details = [zoneName, locationText].filter(Boolean).join(" — ");
+  return `${rawLabel}${details ? ` (${details})` : ""} — Estimate, not guaranteed`;
+};
+
 
 /**
  * Base HTML Template Wrapper
@@ -180,11 +195,7 @@ const getResetPasswordEmail = (resetUrl) => {
 const getCustomerOrderReceipt = (username, orderId, address, mobile, productListHtml, totalAmount, deliveryInstructions, breakdown = {}) => {
   const hasBreakdown = typeof breakdown?.subtotal === "number" && Number.isFinite(breakdown.subtotal);
   const shippingVal = Number(breakdown?.shippingCharge || 0);
-  const rawEstimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
-  const estimateZoneName = typeof breakdown?.deliveryEstimate?.zoneName === "string" ? breakdown.deliveryEstimate.zoneName : "";
-  const estimateLabel = rawEstimateLabel
-    ? `${rawEstimateLabel}${estimateZoneName ? ` (${estimateZoneName})` : ""} — Estimate, not guaranteed`
-    : "";
+  const estimateLabel = formatEstimateEmailText(breakdown?.deliveryEstimate);
 
   const content = `
     <h2>Thank You for Your Order, ${escapeHtml(username)}!</h2>
@@ -280,11 +291,7 @@ const getOrderStatusUpdateEmail = (username, orderId, status) => {
 const getAdminNewOrderAlert = (orderId, customerName, mobile, address, productListHtml, totalAmount, deliveryInstructions, isWebhook = false, breakdown = {}) => {
   const hasBreakdown = typeof breakdown?.subtotal === "number" && Number.isFinite(breakdown.subtotal);
   const shippingVal = Number(breakdown?.shippingCharge || 0);
-  const rawEstimateLabel = typeof breakdown?.deliveryEstimate?.label === "string" ? breakdown.deliveryEstimate.label : "";
-  const estimateZoneName = typeof breakdown?.deliveryEstimate?.zoneName === "string" ? breakdown.deliveryEstimate.zoneName : "";
-  const estimateLabel = rawEstimateLabel
-    ? `${rawEstimateLabel}${estimateZoneName ? ` (${estimateZoneName})` : ""} — Estimate, not guaranteed`
-    : "";
+  const estimateLabel = formatEstimateEmailText(breakdown?.deliveryEstimate);
 
   const content = `
     <h2 style="color: #2e7d32;">📦 NEW ORDER RECEIVED ${isWebhook ? "(Webhook confirmed)" : ""}</h2>

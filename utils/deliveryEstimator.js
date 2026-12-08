@@ -57,7 +57,6 @@ const NEARBY_TAMIL_NADU_DISTRICTS = new Set([
   "NAGAPATTINAM",
   "MAYILADUTHURAI",
   "THIRUVARUR",
-  "TIRUVARUR",
   "THANJAVUR",
   "CUDDALORE",
 ]);
@@ -133,11 +132,13 @@ const STATE_ALIASES = Object.freeze({
   ORISSA: "ODISHA",
   UTTARANCHAL: "UTTARAKHAND",
   TELENGANA: "TELANGANA",
+  "TAMILNADU": "TAMIL NADU",
   "NCT OF DELHI": "DELHI",
   "NEW DELHI": "DELHI",
   "DELHI NCR": "DELHI",
   "JAMMU & KASHMIR": "JAMMU AND KASHMIR",
   "J & K": "JAMMU AND KASHMIR",
+  "J&K": "JAMMU AND KASHMIR",
   "ANDAMAN & NICOBAR": "ANDAMAN AND NICOBAR ISLANDS",
   "ANDAMAN & NICOBAR ISLANDS": "ANDAMAN AND NICOBAR ISLANDS",
   "ANDAMAN AND NICOBAR": "ANDAMAN AND NICOBAR ISLANDS",
@@ -150,14 +151,49 @@ const STATE_ALIASES = Object.freeze({
   "THE DADRA & NAGAR HAVELI AND DAMAN & DIU": "THE DADRA AND NAGAR HAVELI AND DAMAN AND DIU",
 });
 
+// Targets are strictly mapped to districts present in india-pincode's authoritative dataset
 const DISTRICT_ALIASES = Object.freeze({
   TIRUVARUR: "THIRUVARUR",
+  TANJORE: "THANJAVUR",
   TIRUCHIRAPALLI: "TIRUCHIRAPPALLI",
   TRICHY: "TIRUCHIRAPPALLI",
   KANYAKUMARI: "KANNIYAKUMARI",
   TUTICORIN: "THOOTHUKUDI",
+  THOOTHUKUDI: "THOOTHUKUDI",
+  VILUPPURAM: "VILLUPURAM",
+  SIVAGANGAI: "SIVAGANGA",
+  TIRUPUR: "TIRUPPUR",
+  NILGIRIS: "THE NILGIRIS",
+  OOTY: "THE NILGIRIS",
+  PONDICHERRY: "PUDUCHERRY",
+  PONDY: "PUDUCHERRY",
   BANGALORE: "BENGALURU URBAN",
-  "BENGALURU": "BENGALURU URBAN",
+  BENGALURU: "BENGALURU URBAN",
+  "BANGALORE URBAN": "BENGALURU URBAN",
+  "BANGALORE RURAL": "BENGALURU RURAL",
+  MYSORE: "MYSURU",
+  BELGAUM: "BELAGAVI",
+  GULBARGA: "KALABURAGI",
+  SHIMOGA: "SHIVAMOGGA",
+  TUMKUR: "TUMAKURU",
+  COCHIN: "ERNAKULAM",
+  KOCHI: "ERNAKULAM",
+  TRIVANDRUM: "THIRUVANANTHAPURAM",
+  CALICUT: "KOZHIKODE",
+  ALLEPPEY: "ALAPPUZHA",
+  QUILON: "KOLLAM",
+  TRICHUR: "THRISSUR",
+  VIJAYAWADA: "NTR",
+  NELLORE: "SPSR NELLORE",
+  KADAPA: "Y.S.R.",
+  YSR: "Y.S.R.",
+  "WARANGAL URBAN": "HANUMAKONDA",
+  AHMEDABAD: "AHMADABAD",
+  BARODA: "VADODARA",
+  BOMBAY: "MUMBAI",
+  POONA: "PUNE",
+  CALCUTTA: "KOLKATA",
+  DELHI: "NEW DELHI",
 });
 
 const PINCODE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -165,6 +201,7 @@ const MAX_PINCODE_CACHE_ENTRIES = 1000;
 
 let indiaPincodeInstance = null;
 let cachedZoneCatalog = null;
+let cachedStateDistrictMap = null;
 let customPincodeLookupProvider = null;
 const pincodeCache = new Map();
 
@@ -222,7 +259,11 @@ const extractIndianPincode = (text) => {
 
 const normalizeWhitespaceUpper = (raw) => {
   if (typeof raw !== "string") return "";
-  return raw.trim().replace(/\s+/g, " ").toUpperCase();
+  return raw
+    .trim()
+    .replace(/[-_,]+/g, " ")
+    .replace(/\s+/g, " ")
+    .toUpperCase();
 };
 
 const normalizeIndianState = (raw) => {
@@ -239,17 +280,109 @@ const normalizeDistrictName = (raw) => {
 };
 
 /**
+ * Builds and caches an authoritative Map<canonicalState, Set<canonicalDistrict>>
+ * directly from india-pincode's bundled offline dataset.
+ */
+const getStateDistrictMap = () => {
+  if (cachedStateDistrictMap) return cachedStateDistrictMap;
+
+  const ip = getPincodeInstance();
+  const map = new Map();
+
+  for (const stateName of ALL_INDIAN_STATES) {
+    const rawDistrictsResp = ip.getDistrictsByState(stateName);
+    const rawDistricts = Array.isArray(rawDistrictsResp)
+      ? rawDistrictsResp
+      : Array.isArray(rawDistrictsResp?.data)
+        ? rawDistrictsResp.data
+        : [];
+    const normalizedSet = new Set(
+      rawDistricts.map((d) => normalizeDistrictName(d)).filter(Boolean)
+    );
+    map.set(stateName, normalizedSet);
+  }
+
+  cachedStateDistrictMap = map;
+  return cachedStateDistrictMap;
+};
+
+/**
+ * Validates that state is a known Indian State/UT and, if district is provided,
+ * that the normalized district actually belongs to that state in the offline dataset.
+ */
+const validateStateDistrict = ({ state, district } = {}) => {
+  const rawState = typeof state === "string" ? state.trim() : "";
+  const rawDistrict = typeof district === "string" ? district.trim() : "";
+
+  if (rawDistrict && !rawState) {
+    return {
+      valid: false,
+      state: "",
+      district: "",
+      reason: "INVALID_DISTRICT",
+      message: "Please select your state before specifying a district so your delivery zone can be verified.",
+    };
+  }
+
+  if (!rawState) {
+    return {
+      valid: false,
+      state: "",
+      district: "",
+      reason: "MISSING_DESTINATION",
+      message: "Please select a valid Indian state or union territory.",
+    };
+  }
+
+  const canonicalState = normalizeIndianState(rawState);
+  if (!canonicalState) {
+    return {
+      valid: false,
+      state: "",
+      district: "",
+      reason: "INVALID_STATE",
+      message: "Please select a valid Indian state or union territory for delivery estimation.",
+    };
+  }
+
+  if (!rawDistrict) {
+    return { valid: true, state: canonicalState, district: "", reason: null, message: "" };
+  }
+
+  const cleanDistrict = normalizeDistrictName(rawDistrict);
+  const validDistricts = getStateDistrictMap().get(canonicalState);
+  if (!validDistricts || !validDistricts.has(cleanDistrict)) {
+    return {
+      valid: false,
+      state: canonicalState,
+      district: "",
+      reason: "INVALID_DISTRICT",
+      message: `Selected district "${rawDistrict}" does not belong to ${canonicalState} or could not be verified. Please choose a valid state and district combination.`,
+    };
+  }
+
+  return {
+    valid: true,
+    state: canonicalState,
+    district: cleanDistrict,
+    reason: null,
+    message: "",
+  };
+};
+
+/**
  * Maps an Indian state and optional district to one of the 5 delivery zones from Velankanni.
+ * Rejects mismatched or unverified districts instead of misclassifying them.
  */
 const classifyDeliveryZone = ({ state, district } = {}) => {
-  const canonicalState = normalizeIndianState(state);
-  if (!canonicalState) return null;
+  const validation = validateStateDistrict({ state, district });
+  if (!validation.valid) return null;
 
-  const cleanDistrict = normalizeDistrictName(district);
+  const { state: canonicalState, district: cleanDistrict } = validation;
 
   if (canonicalState === "TAMIL NADU") {
     if (cleanDistrict && NEARBY_TAMIL_NADU_DISTRICTS.has(cleanDistrict)) {
-      return { ...DELIVERY_ZONES.nagapattinam_nearby, state: canonicalState, district: cleanDistrict || null };
+      return { ...DELIVERY_ZONES.nagapattinam_nearby, state: canonicalState, district: cleanDistrict };
     }
     return { ...DELIVERY_ZONES.tamil_nadu, state: canonicalState, district: cleanDistrict || null };
   }
@@ -297,7 +430,7 @@ const buildUnavailableResult = ({
   canSelectLocationFallback,
   message:
     message ||
-    "Delivery timeframe for this location is currently unavailable. Please select your state and district, or proceed with your order and we will share tracking once dispatched from Velankanni.",
+    "Delivery timeframe is currently unavailable for this location. You may still continue checkout, or select a valid State & District to view an estimated timeframe.",
 });
 
 const buildCalculatedResult = ({ zoneInfo, pincode = "", source = "pincode_dataset" }) => {
@@ -363,7 +496,7 @@ const lookupPincodeOffline = async (cleanPincode) => {
 /**
  * Resolves an offline delivery timeframe estimate from Velankanni (PIN 611111).
  * Uses the bundled India PIN-code dataset when a valid 6-digit PIN is known,
- * or an explicit state/district fallback when provided. Never guesses from PIN prefixes.
+ * or a strictly validated State/District fallback when provided. Never guesses from PIN prefixes.
  */
 const estimateDeliveryFromVelankanni = async ({ pincode, address, state, district } = {}) => {
   const explicitPin = normalizeIndianPincode(pincode);
@@ -380,21 +513,27 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
   const rawState = typeof state === "string" ? state.trim() : "";
   const rawDistrict = typeof district === "string" ? district.trim() : "";
 
-  if (rawState) {
-    const canonicalState = normalizeIndianState(rawState);
-    if (!canonicalState) {
+  let validatedFallback = null;
+  if (rawState || rawDistrict) {
+    validatedFallback = validateStateDistrict({ state: rawState, district: rawDistrict });
+    if (!validatedFallback.valid) {
       return buildUnavailableResult({
         pincode: cleanPincode,
-        reason: "INVALID_STATE",
+        district: null,
+        state: null,
+        reason: validatedFallback.reason,
         canSelectLocationFallback: true,
-        message: "Please select a valid Indian state or union territory for delivery estimation.",
+        message: validatedFallback.message,
       });
     }
   }
 
   if (!cleanPincode) {
-    if (rawState) {
-      const zoneInfo = classifyDeliveryZone({ state: rawState, district: rawDistrict });
+    if (validatedFallback?.valid) {
+      const zoneInfo = classifyDeliveryZone({
+        state: validatedFallback.state,
+        district: validatedFallback.district,
+      });
       if (zoneInfo) {
         return buildCalculatedResult({ zoneInfo, pincode: "", source: "state_district_selection" });
       }
@@ -414,10 +553,19 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
       if (zoneInfo) {
         return buildCalculatedResult({ zoneInfo, pincode: cleanPincode, source: "pincode_dataset" });
       }
+      return buildUnavailableResult({
+        pincode: cleanPincode,
+        reason: "UNAVAILABLE",
+        canSelectLocationFallback: true,
+        message: `Location details for PIN code ${cleanPincode} could not be verified in our offline dataset. Please select a valid state and district, or continue checkout without an estimate.`,
+      });
     }
 
-    if (rawState) {
-      const fallbackZone = classifyDeliveryZone({ state: rawState, district: rawDistrict });
+    if (validatedFallback?.valid) {
+      const fallbackZone = classifyDeliveryZone({
+        state: validatedFallback.state,
+        district: validatedFallback.district,
+      });
       if (fallbackZone) {
         return buildCalculatedResult({
           zoneInfo: fallbackZone,
@@ -430,8 +578,8 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
     const reason = lookup?.reason || "UNKNOWN_PINCODE";
     const message =
       reason === "UNKNOWN_PINCODE"
-        ? `PIN code ${cleanPincode} was not found in our offline postal dataset. Please select your state and district below to view an estimated delivery timeframe, or proceed with your order.`
-        : "Offline PIN-code lookup failed for this address. You may select your state and district or proceed with your order.";
+        ? `PIN code ${cleanPincode} was not found in our offline postal dataset. Please select your state and district below to check delivery availability, or continue checkout without an estimate.`
+        : "Offline PIN-code lookup failed for this address. You may select a valid state and district, or continue checkout without an estimate.";
 
     return buildUnavailableResult({
       pincode: cleanPincode,
@@ -441,8 +589,11 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
     });
   } catch (err) {
     console.error("Offline delivery lookup error:", err?.message || err);
-    if (rawState) {
-      const fallbackZone = classifyDeliveryZone({ state: rawState, district: rawDistrict });
+    if (validatedFallback?.valid) {
+      const fallbackZone = classifyDeliveryZone({
+        state: validatedFallback.state,
+        district: validatedFallback.district,
+      });
       if (fallbackZone) {
         return buildCalculatedResult({
           zoneInfo: fallbackZone,
@@ -466,21 +617,13 @@ const estimateDeliveryFromVelankanni = async ({ pincode, address, state, distric
 const getDeliveryZoneCatalog = () => {
   if (cachedZoneCatalog) return cachedZoneCatalog;
 
-  const ip = getPincodeInstance();
+  const stateDistrictMap = getStateDistrictMap();
   const states = [...ALL_INDIAN_STATES];
   const districtsByState = {};
 
   for (const stateName of states) {
-    const rawDistrictsResp = ip.getDistrictsByState(stateName);
-    const rawDistricts = Array.isArray(rawDistrictsResp)
-      ? rawDistrictsResp
-      : Array.isArray(rawDistrictsResp?.data)
-        ? rawDistrictsResp.data
-        : [];
-    const normalized = Array.from(
-      new Set(rawDistricts.map((d) => normalizeDistrictName(d)).filter(Boolean))
-    ).sort((a, b) => a.localeCompare(b));
-    districtsByState[stateName] = normalized;
+    const distSet = stateDistrictMap.get(stateName) || new Set();
+    districtsByState[stateName] = Array.from(distSet).sort((a, b) => a.localeCompare(b));
   }
 
   cachedZoneCatalog = {
@@ -514,6 +657,8 @@ module.exports = {
   extractIndianPincode,
   normalizeIndianState,
   normalizeDistrictName,
+  getStateDistrictMap,
+  validateStateDistrict,
   classifyDeliveryZone,
   estimateDeliveryFromVelankanni,
   getDeliveryZoneCatalog,

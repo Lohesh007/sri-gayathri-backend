@@ -74,7 +74,11 @@ router.post("/delivery-estimate", deliveryEstimateLimiter, async (req, res) => {
       state: typeof state === "string" ? state : "",
       district: typeof district === "string" ? district : "",
     });
-    if (result.reason === "INVALID_PINCODE" || result.reason === "INVALID_STATE") {
+    if (
+      result.reason === "INVALID_PINCODE" ||
+      result.reason === "INVALID_STATE" ||
+      result.reason === "INVALID_DISTRICT"
+    ) {
       return res.status(400).json(result);
     }
     res.json(result);
