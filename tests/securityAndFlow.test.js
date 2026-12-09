@@ -473,6 +473,12 @@ before(async () => {
     carouselEnabled: true,
     slideCount: 6,
     categories: [],
+    newArrivalsMode: "auto",
+    newArrivalsProductIds: [],
+    newArrivalsCount: 4,
+    popularMode: "auto",
+    popularProductIds: [],
+    popularCount: 4,
     createdAt: new Date(),
     updatedAt: new Date(),
   }));
@@ -3388,5 +3394,192 @@ describe("Admin-Only Homepage Management & Dynamic Hero/Category Settings", () =
     const statueProducts = await api("GET", "/api/products?category=Statues");
     assert.equal(statueProducts.status, 200);
     assert.equal(statueProducts.json.length, 1);
+  });
+
+  test("manages New Arrivals in auto (createdAt desc) and manual modes, rejecting invalid or inactive product IDs", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin-na@test.com", mobile: "9333300007", isAdmin: true });
+
+    const pOld = await seedProduct({ name: "Old Chain", category: "Chains", subcategory: "gold chain", price: 110, mrp: 150, stock: 5 });
+    const pMid = await seedProduct({ name: "Mid Rosary", category: "Rosaries", subcategory: "wood rosary", price: 210, mrp: 250, stock: 5 });
+    const pNew = await seedProduct({ name: "New Statue", category: "Statues", subcategory: "fibre statues", price: 950, mrp: 1100, stock: 5 });
+    const pInactive = await seedProduct({ name: "Inactive Cross", category: "Cross", subcategory: "steel cross", price: 180, mrp: 220, stock: 5 });
+
+    stores.products[0].createdAt = new Date("2026-08-01T10:00:00Z");
+    stores.products[1].createdAt = new Date("2026-10-01T10:00:00Z");
+    stores.products[2].createdAt = new Date("2026-12-01T10:00:00Z");
+    stores.products[3].createdAt = new Date("2026-12-05T10:00:00Z");
+    stores.products[3].isActive = false;
+
+    // Default auto mode respects count & excludes inactive
+    const autoPreview = await api("POST", "/api/homepage/admin/preview", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+        newArrivalsMode: "auto",
+        newArrivalsCount: 2,
+        newArrivalsProductIds: [],
+      },
+    });
+    assert.equal(autoPreview.status, 200);
+    assert.deepEqual(
+      autoPreview.json.resolved.newArrivalsProducts.map((p) => p._id),
+      [pNew._id.toString(), pMid._id.toString()]
+    );
+
+    // Reject manual mode with empty selection or inactive/bogus IDs
+    const emptyManual = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+        newArrivalsMode: "manual",
+        newArrivalsProductIds: [],
+      },
+    });
+    assert.equal(emptyManual.status, 400);
+
+    const inactiveManual = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+        newArrivalsMode: "manual",
+        newArrivalsProductIds: [pOld._id.toString(), pInactive._id.toString()],
+      },
+    });
+    assert.equal(inactiveManual.status, 400);
+
+    const badIdManual = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+        newArrivalsMode: "manual",
+        newArrivalsProductIds: ["bad-object-id"],
+      },
+    });
+    assert.equal(badIdManual.status, 400);
+
+    // Publish manual order [pOld, pNew] — must strictly show ONLY those two in exact order
+    const saveManual = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+        newArrivalsMode: "manual",
+        newArrivalsCount: 4,
+        newArrivalsProductIds: [pOld._id.toString(), pNew._id.toString()],
+      },
+    });
+    assert.equal(saveManual.status, 200);
+    assert.deepEqual(
+      saveManual.json.resolved.newArrivalsProducts.map((p) => p._id),
+      [pOld._id.toString(), pNew._id.toString()]
+    );
+
+    const publicRes = await api("GET", "/api/homepage");
+    assert.equal(publicRes.status, 200);
+    assert.equal(publicRes.json.settings.newArrivalsMode, "manual");
+    assert.deepEqual(
+      publicRes.json.resolved.newArrivalsProducts.map((p) => p._id),
+      [pOld._id.toString(), pNew._id.toString()]
+    );
+    assert.ok(!publicRes.json.resolved.newArrivalsProducts.some((p) => p._id === pMid._id.toString()));
+  });
+
+  test("manages Popular Products in auto (genuine non-cancelled/non-refunded sales) and manual modes + reset", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin-popsec@test.com", mobile: "9333300008", isAdmin: true });
+    const { user: buyer } = await seedUser({ email: "buyer-popsec@test.com", mobile: "9333300009", isAdmin: false });
+
+    const pBest = await seedProduct({ name: "Best Altar Cross", category: "Cross", subcategory: "steel cross", price: 320, mrp: 400, stock: 15 });
+    const pSecond = await seedProduct({ name: "Second Rosary", category: "Rosaries", subcategory: "wood rosary", price: 180, mrp: 220, stock: 15 });
+    const pRefunded = await seedProduct({ name: "Fully Refunded Statue", category: "Statues", subcategory: "fibre statues", price: 1500, mrp: 1800, stock: 15 });
+
+    // Eligible delivered order vs cancelled / failed / fully-refunded orders
+    await Order.create({
+      user: buyer._id,
+      items: [
+        { productId: pBest._id, name: pBest.name, price: 320, quantity: 6, image: pBest.image },
+        { productId: pSecond._id, name: pSecond.name, price: 180, quantity: 2, image: pSecond.image },
+      ],
+      totalAmount: 2280,
+      status: "Delivered",
+    });
+    await Order.create({
+      user: buyer._id,
+      items: [{ productId: pRefunded._id, name: pRefunded.name, price: 1500, quantity: 10, image: pRefunded.image }],
+      totalAmount: 15000,
+      status: "Delivered",
+      refundStatus: "processed",
+      refundAmount: 15000,
+    });
+    await Order.create({
+      user: buyer._id,
+      items: [{ productId: pRefunded._id, name: pRefunded.name, price: 1500, quantity: 8, image: pRefunded.image }],
+      totalAmount: 12000,
+      status: "Cancelled",
+    });
+
+    // Public GET loads genuine sales order ranking for Popular Products even when Hero is featured!
+    const publicAuto = await api("GET", "/api/homepage");
+    assert.equal(publicAuto.status, 200);
+    assert.equal(publicAuto.json.resolved.popularMode, "auto");
+    assert.equal(publicAuto.json.resolved.popularSectionMeta.hasReliableSalesData, true);
+    assert.equal(publicAuto.json.resolved.popularProducts[0]._id, pBest._id.toString());
+    assert.equal(publicAuto.json.resolved.popularProducts[0].salesBacked, true);
+    assert.equal(publicAuto.json.resolved.popularProducts[1]._id, pSecond._id.toString());
+    assert.equal(publicAuto.json.resolved.popularProducts[2]._id, pRefunded._id.toString());
+    assert.equal(publicAuto.json.resolved.popularProducts[2].salesBacked, false);
+
+    // Switch Popular Products to manual order [pSecond] -> only pSecond shown
+    const saveManualPop = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+        popularMode: "manual",
+        popularCount: 4,
+        popularProductIds: [pSecond._id.toString()],
+      },
+    });
+    assert.equal(saveManualPop.status, 200);
+    assert.deepEqual(
+      saveManualPop.json.resolved.popularProducts.map((p) => p._id),
+      [pSecond._id.toString()]
+    );
+
+    // Preview does not overwrite saved manual mode, whereas reset restores both sections to auto
+    const resetRes = await api("POST", "/api/homepage/admin/reset", { token: adminToken });
+    assert.equal(resetRes.status, 200);
+    assert.equal(resetRes.json.settings.newArrivalsMode, "auto");
+    assert.deepEqual(resetRes.json.settings.newArrivalsProductIds, []);
+    assert.equal(resetRes.json.settings.popularMode, "auto");
+    assert.deepEqual(resetRes.json.settings.popularProductIds, []);
+    assert.equal(resetRes.json.resolved.popularProducts[0]._id, pBest._id.toString());
   });
 });

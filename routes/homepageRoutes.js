@@ -15,13 +15,15 @@ const {
   resolveHomepagePayload,
 } = require("../utils/homepageResolver");
 
-// Public endpoint: return resolved safe homepage configuration (hero slides + ordered categories)
+// Public endpoint: return resolved safe homepage configuration (hero slides + ordered categories + sections)
 router.get("/", async (_req, res) => {
   try {
     const saved = await HomepageSettings.findOne({ key: "default" });
     const products = await Product.find({}).sort({ createdAt: -1 });
     const activeHeroMode = saved?.heroMode || "featured";
-    const orders = activeHeroMode === "popular" ? await Order.find({}) : [];
+    const activePopularMode = saved?.popularMode || "auto";
+    const needsOrders = activeHeroMode === "popular" || activePopularMode === "auto";
+    const orders = needsOrders ? await Order.find({}) : [];
 
     const payload = resolveHomepagePayload(saved || getDefaultHomepageSettings(), products, orders);
     return res.json(payload);
@@ -82,7 +84,8 @@ router.post("/admin/preview", protect, isAdmin, async (req, res) => {
       return res.status(400).json({ message: error });
     }
 
-    const orders = value.heroMode === "popular" ? await Order.find({}) : [];
+    const needsOrders = value.heroMode === "popular" || value.popularMode === "auto";
+    const orders = needsOrders ? await Order.find({}) : [];
     const { settings, resolved } = resolveHomepagePayload(value, products, orders);
     return res.json({ settings, resolved });
   } catch (err) {
@@ -111,13 +114,20 @@ router.put("/admin", protect, isAdmin, async (req, res) => {
           carouselEnabled: value.carouselEnabled,
           slideCount: value.slideCount,
           categories: value.categories,
+          newArrivalsMode: value.newArrivalsMode,
+          newArrivalsProductIds: value.newArrivalsProductIds,
+          newArrivalsCount: value.newArrivalsCount,
+          popularMode: value.popularMode,
+          popularProductIds: value.popularProductIds,
+          popularCount: value.popularCount,
           updatedBy: req.user._id,
         },
       },
       { upsert: true, returnDocument: "after", runValidators: true }
     );
 
-    const orders = value.heroMode === "popular" ? await Order.find({}) : [];
+    const needsOrders = value.heroMode === "popular" || value.popularMode === "auto";
+    const orders = needsOrders ? await Order.find({}) : [];
     const { settings, resolved } = resolveHomepagePayload(updatedDoc, products, orders);
 
     return res.json({
@@ -147,7 +157,8 @@ router.post("/admin/reset", protect, isAdmin, async (req, res) => {
     );
 
     const products = await Product.find({}).sort({ createdAt: -1 });
-    const { settings, resolved } = resolveHomepagePayload(updatedDoc, products, []);
+    const orders = await Order.find({});
+    const { settings, resolved } = resolveHomepagePayload(updatedDoc, products, orders);
 
     return res.json({
       message: "Homepage settings restored to defaults.",
