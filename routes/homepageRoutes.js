@@ -114,7 +114,7 @@ router.put("/admin", protect, isAdmin, async (req, res) => {
           updatedBy: req.user._id,
         },
       },
-      { upsert: true, new: true, runValidators: true }
+      { upsert: true, returnDocument: "after", runValidators: true }
     );
 
     const orders = value.heroMode === "popular" ? await Order.find({}) : [];
@@ -143,7 +143,7 @@ router.post("/admin/reset", protect, isAdmin, async (req, res) => {
           updatedBy: req.user._id,
         },
       },
-      { upsert: true, new: true, runValidators: true }
+      { upsert: true, returnDocument: "after", runValidators: true }
     );
 
     const products = await Product.find({}).sort({ createdAt: -1 });

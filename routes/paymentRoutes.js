@@ -300,7 +300,7 @@ router.post("/webhook", async (req, res) => {
               capturedCurrency: paymentCurrency,
             },
           },
-          { new: true }
+          { returnDocument: "after" }
         );
         if (mismatchOrder) {
           await notifyReconciliation(
@@ -324,7 +324,7 @@ router.post("/webhook", async (req, res) => {
             capturedCurrency: paymentCurrency,
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       );
       if (!claimedOrder) return res.status(200).send("already processed");
 
@@ -712,7 +712,7 @@ router.post("/refund/:orderId", protect, isAdmin, async (req, res, next) => {
         },
       },
     },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (!lockedOrder) {
