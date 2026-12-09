@@ -20,6 +20,7 @@ const productSchema = new mongoose.Schema(
     mrp: { type: Number, required: true },
     price: { type: Number, required: true },
     stock: { type: Number, required: true, default: 0 },
+    isActive: { type: Boolean, default: true },
     description: { type: String, default: "" },
     reviews: [reviewSchema],
     rating: { type: Number, required: true, default: 0 },
