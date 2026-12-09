@@ -23,8 +23,8 @@
     "helmet": "^8.3.0",
     "india-pincode": "^2.5.9",
     "jsonwebtoken": "^9.0.2",
-    "mongodb": "^7.0.0",
-    "mongoose": "^8.19.3",
+    "mongodb": "^7.10.0",
+    "mongoose": "^9.13.3",
     "nodemon": "^3.1.10",
     "razorpay": "^2.9.6"
   }

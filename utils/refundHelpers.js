@@ -367,7 +367,7 @@ const acquireWebhookEvent = async ({ eventId, event, refundId, paymentId, orderI
       },
       $inc: { attempts: 1 },
     },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (claimed) {
@@ -499,7 +499,7 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
           [`refunds.$.notifications.${notifKey}.attempts`]: 1,
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!claimedOrder) {
@@ -621,7 +621,7 @@ const sendRefundNotifications = async ({ order, refundRecord, stage, customer })
           "refunds.$.notifications.failedAdmin.attempts": 1,
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!claimedOrder) {

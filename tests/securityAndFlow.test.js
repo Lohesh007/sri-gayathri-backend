@@ -26,6 +26,7 @@ const Product = require("../models/Product");
 const Cart = require("../models/Cart");
 const Order = require("../models/Order");
 const WebhookEvent = require("../models/WebhookEvent");
+const HomepageSettings = require("../models/HomepageSettings");
 const paymentRouter = require("../routes/paymentRoutes");
 const sendEmail = require("../utils/sendEmail");
 const { calculateShippingCharge, calculateOrderPricing } = require("../utils/shippingCalculator");
@@ -54,6 +55,7 @@ const stores = {
   carts: [],
   orders: [],
   webhookEvents: [],
+  homepageSettings: [],
 };
 
 const sentEmails = [];
@@ -315,16 +317,21 @@ function installModelMocks(Model, storeName, defaultsFn = () => ({})) {
     }
     return { matchedCount: 1, modifiedCount: 1 };
   };
-  Model.findOneAndUpdate = async (query, update) => {
+  Model.findOneAndUpdate = async (query, update, options = {}) => {
     let matchedCtx = {};
-    const target = arr().find((d) => {
+    let target = arr().find((d) => {
       const ctx = {};
       if (!matchesQuery(d, query, ctx)) return false;
       matchedCtx = ctx;
       return true;
     });
-    if (!target) return null;
+    if (!target) {
+      if (!options?.upsert) return null;
+      target = { _id: newOid(), ...defaultsFn(), ...query, createdAt: new Date() };
+      arr().push(target);
+    }
     applyUpdate(target, update, matchedCtx);
+    target.updatedAt = new Date();
     if (storeName === "orders") {
       target.__v = (target.__v ?? 0) + 1;
     }
@@ -458,6 +465,17 @@ before(async () => {
   installModelMocks(Cart, "carts", () => ({ items: [] }));
   installModelMocks(Order, "orders", () => ({ status: "Pending", refundStatus: "none", refundAmount: 0, activeRefundAttempt: null, refunds: [], createdAt: new Date() }));
   installModelMocks(WebhookEvent, "webhookEvents", () => ({ status: "received", attempts: 0, processedAt: new Date() }));
+  installModelMocks(HomepageSettings, "homepageSettings", () => ({
+    key: "default",
+    heroMode: "featured",
+    featuredProductId: null,
+    heroLabel: "Featured Product",
+    carouselEnabled: true,
+    slideCount: 6,
+    categories: [],
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  }));
 
   origAxiosPost = axios.post;
   axios.post = async (url, data) => {
@@ -519,6 +537,7 @@ beforeEach(() => {
   stores.carts = [];
   stores.orders = [];
   stores.webhookEvents = [];
+  stores.homepageSettings = [];
   sentEmails.length = 0;
   emailShouldFail = false;
   emailDelayMs = 0;
@@ -3063,5 +3082,311 @@ describe("Shipping Charges, Delivery Estimates & Payment Integrity", () => {
     assert.equal(createPinWithBadFallback.json.deliveryEstimate.district, "CHENNAI");
     assert.equal(createPinWithBadFallback.json.deliveryEstimate.state, "TAMIL NADU");
     assert.equal(createPinWithBadFallback.json.deliveryEstimate.source, "pincode_dataset");
+  });
+});
+
+describe("Admin-Only Homepage Management & Dynamic Hero/Category Settings", () => {
+  const defaultCatsPayload = [
+    { category: "Rosaries", visible: true, order: 0 },
+    { category: "Statues", visible: true, order: 1 },
+    { category: "Photos", visible: true, order: 2 },
+    { category: "Cross", visible: true, order: 3 },
+    { category: "Keychain", visible: true, order: 4 },
+    { category: "Others", visible: true, order: 5 },
+    { category: "Lights", visible: false, order: 6 },
+    { category: "Bangles", visible: false, order: 7 },
+    { category: "Chains", visible: false, order: 8 },
+  ];
+
+  test("rejects unauthenticated and non-admin access while returning safe public settings", async () => {
+    const { token: custToken } = await seedUser({ email: "cust-home@test.com", mobile: "9333300001", isAdmin: false });
+
+    const noAuthGet = await api("GET", "/api/homepage/admin");
+    assert.equal(noAuthGet.status, 401);
+
+    const custGet = await api("GET", "/api/homepage/admin", { token: custToken });
+    assert.equal(custGet.status, 403);
+
+    const custPreview = await api("POST", "/api/homepage/admin/preview", {
+      token: custToken,
+      body: { heroMode: "new_arrivals", heroLabel: "New", carouselEnabled: true, slideCount: 4, categories: defaultCatsPayload },
+    });
+    assert.equal(custPreview.status, 403);
+
+    const custPut = await api("PUT", "/api/homepage/admin", {
+      token: custToken,
+      body: { heroMode: "new_arrivals", heroLabel: "New", carouselEnabled: true, slideCount: 4, categories: defaultCatsPayload },
+    });
+    assert.equal(custPut.status, 403);
+
+    const custReset = await api("POST", "/api/homepage/admin/reset", { token: custToken });
+    assert.equal(custReset.status, 403);
+
+    const pub = await api("GET", "/api/homepage");
+    assert.equal(pub.status, 200);
+    assert.equal(pub.json.settings.heroMode, "featured");
+    assert.equal(pub.json.resolved.categories.length, 6);
+    assert.equal(pub.json.settings.updatedBy, undefined);
+  });
+
+  test("supports featured product mode, carousel/slide settings, preview without save, publish persistence, and reset", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin-home@test.com", mobile: "9333300002", isAdmin: true });
+
+    const p1 = await seedProduct({ name: "Olive Wood Rosary", category: "Rosaries", subcategory: "wood rosary", price: 220, mrp: 280, stock: 10 });
+    const p2 = await seedProduct({ name: "Velankanni Statue", category: "Statues", subcategory: "fibre statues", price: 1800, mrp: 2100, stock: 5 });
+    const pInactive = await seedProduct({ name: "Discontinued Frame", category: "Photos", subcategory: "wood framed photos", price: 400, mrp: 500, stock: 2 });
+    stores.products[2].isActive = false;
+
+    // Preview does not persist changes
+    const previewRes = await api("POST", "/api/homepage/admin/preview", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: p2._id.toString(),
+        heroLabel: "Shrine Exclusive",
+        carouselEnabled: false,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.json.resolved.heroSlides.length, 1);
+    assert.equal(previewRes.json.resolved.heroSlides[0]._id, p2._id.toString());
+    assert.equal(previewRes.json.resolved.heroLabel, "Shrine Exclusive");
+    assert.equal(stores.homepageSettings.length, 0);
+
+    // Reject inactive, unknown, and malformed featured product IDs
+    const badInactive = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: pInactive._id.toString(),
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(badInactive.status, 400);
+
+    const badFormat = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: "not-an-object-id",
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(badFormat.status, 400);
+
+    const missingProduct = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: new mongoose.Types.ObjectId().toString(),
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(missingProduct.status, 400);
+
+    // Save & publish persisted configuration
+    const saveRes = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: p2._id.toString(),
+        heroLabel: "Basilica Spotlight",
+        carouselEnabled: true,
+        slideCount: 2,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(saveRes.status, 200);
+    assert.equal(saveRes.json.resolved.heroSlides[0]._id, p2._id.toString());
+    assert.equal(saveRes.json.resolved.heroSlides[1]._id, p1._id.toString());
+
+    const pubAfterSave = await api("GET", "/api/homepage");
+    assert.equal(pubAfterSave.status, 200);
+    assert.equal(pubAfterSave.json.resolved.heroLabel, "Basilica Spotlight");
+    assert.equal(pubAfterSave.json.resolved.heroSlides.length, 2);
+    assert.equal(pubAfterSave.json.resolved.heroSlides[0]._id, p2._id.toString());
+
+    // Restore defaults
+    const resetRes = await api("POST", "/api/homepage/admin/reset", { token: adminToken });
+    assert.equal(resetRes.status, 200);
+    assert.equal(resetRes.json.settings.heroMode, "featured");
+    assert.equal(resetRes.json.settings.featuredProductId, null);
+    assert.equal(resetRes.json.settings.heroLabel, "Featured Product");
+    assert.equal(resetRes.json.settings.slideCount, 6);
+  });
+
+  test("new_arrivals sorts by createdAt descending and excludes inactive products", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin-new@test.com", mobile: "9333300003", isAdmin: true });
+
+    const older = await seedProduct({ name: "Older Cross", category: "Cross", subcategory: "steel cross", price: 120, mrp: 150, stock: 5 });
+    const newer = await seedProduct({ name: "Newest Rosary", category: "Rosaries", subcategory: "chain rosary", price: 240, mrp: 300, stock: 5 });
+    const newestInactive = await seedProduct({ name: "Newest Inactive Statue", category: "Statues", subcategory: "ceramic statues", price: 500, mrp: 600, stock: 5 });
+
+    stores.products[0].createdAt = new Date("2026-10-01T10:00:00Z");
+    stores.products[1].createdAt = new Date("2026-11-15T10:00:00Z");
+    stores.products[2].createdAt = new Date("2026-12-01T10:00:00Z");
+    stores.products[2].isActive = false;
+
+    const saveRes = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "new_arrivals",
+        featuredProductId: null,
+        heroLabel: "New Arrival",
+        carouselEnabled: true,
+        slideCount: 2,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(saveRes.status, 200);
+    const slides = saveRes.json.resolved.heroSlides;
+    assert.equal(slides.length, 2);
+    assert.equal(slides[0]._id, newer._id.toString());
+    assert.equal(slides[1]._id, older._id.toString());
+    assert.ok(!slides.some((s) => s._id === newestInactive._id.toString()));
+  });
+
+  test("popular mode aggregates eligible orders accurately, excludes cancelled/ineligible orders, and reports safe fallback when empty", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin-pop@test.com", mobile: "9333300004", isAdmin: true });
+    const { user: buyer } = await seedUser({ email: "buyer-pop@test.com", mobile: "9333300005", isAdmin: false });
+
+    const pLow = await seedProduct({ name: "Prayer Card Pack", category: "Photos", subcategory: "unframed photos", price: 100, mrp: 120, stock: 20 });
+    const pTop = await seedProduct({ name: "Basilica Rosary", category: "Rosaries", subcategory: "thread rosary", price: 150, mrp: 200, stock: 20 });
+    const pCancelledOnly = await seedProduct({ name: "Cancelled Statue", category: "Statues", subcategory: "pop statues", price: 900, mrp: 1000, stock: 5 });
+
+    // No orders yet -> honest fallback metadata without fabricated sales
+    const noSalesPreview = await api("POST", "/api/homepage/admin/preview", {
+      token: adminToken,
+      body: {
+        heroMode: "popular",
+        featuredProductId: null,
+        heroLabel: "Popular Product",
+        carouselEnabled: true,
+        slideCount: 3,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(noSalesPreview.status, 200);
+    assert.equal(noSalesPreview.json.resolved.popularityMeta.hasReliableSalesData, false);
+    assert.equal(noSalesPreview.json.resolved.popularityMeta.fallbackUsed, true);
+    assert.ok(noSalesPreview.json.resolved.popularityMeta.message.toLowerCase().includes("no eligible"));
+
+    // Seed eligible delivered order for pTop (qty 5) & pLow (qty 1), plus cancelled/unpaid/refunded orders for pCancelledOnly (qty 50)
+    await Order.create({
+      user: buyer._id,
+      items: [
+        { productId: pTop._id, name: pTop.name, price: 150, quantity: 5, image: pTop.image },
+        { productId: pLow._id, name: pLow.name, price: 100, quantity: 1, image: pLow.image },
+      ],
+      totalAmount: 850,
+      status: "Delivered",
+    });
+    await Order.create({
+      user: buyer._id,
+      items: [{ productId: pCancelledOnly._id, name: pCancelledOnly.name, price: 900, quantity: 50, image: pCancelledOnly.image }],
+      totalAmount: 45000,
+      status: "Cancelled",
+    });
+    await Order.create({
+      user: buyer._id,
+      items: [{ productId: pCancelledOnly._id, name: pCancelledOnly.name, price: 900, quantity: 20, image: pCancelledOnly.image }],
+      totalAmount: 18000,
+      status: "PendingPayment",
+    });
+
+    const savePop = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "popular",
+        featuredProductId: null,
+        heroLabel: "Popular Product",
+        carouselEnabled: true,
+        slideCount: 3,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(savePop.status, 200);
+    assert.equal(savePop.json.resolved.popularityMeta.hasReliableSalesData, true);
+    assert.equal(savePop.json.resolved.popularityMeta.eligibleOrderCount, 1);
+    assert.equal(savePop.json.resolved.heroSlides[0]._id, pTop._id.toString());
+    assert.equal(savePop.json.resolved.heroSlides[1]._id, pLow._id.toString());
+    assert.equal(savePop.json.resolved.heroSlides[0].salesBacked, true);
+    assert.equal(savePop.json.resolved.heroSlides[2].salesBacked, false);
+  });
+
+  test("validates categories, reorders homepage visibility without deleting catalog categories, and rejects invalid modes/slide counts", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin-cat@test.com", mobile: "9333300006", isAdmin: true });
+    await seedProduct({ name: "Brass Statue", category: "Statues", subcategory: "ceramic statues", price: 650, mrp: 800, stock: 4 });
+
+    const invalidCat = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: [{ category: "BogusCategory", visible: true, order: 0 }],
+      },
+    });
+    assert.equal(invalidCat.status, 400);
+
+    const invalidSlide = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 25,
+        categories: defaultCatsPayload,
+      },
+    });
+    assert.equal(invalidSlide.status, 400);
+
+    // Hide Statues from homepage & promote Lights to position 0
+    const customOrder = [
+      { category: "Lights", visible: true, order: 0 },
+      { category: "Rosaries", visible: true, order: 1 },
+      { category: "Cross", visible: true, order: 2 },
+      { category: "Statues", visible: false, order: 3 },
+      { category: "Photos", visible: true, order: 4 },
+      { category: "Keychain", visible: true, order: 5 },
+      { category: "Others", visible: true, order: 6 },
+    ];
+    const saveCat = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: null,
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 4,
+        categories: customOrder,
+      },
+    });
+    assert.equal(saveCat.status, 200);
+    const visibleNames = saveCat.json.resolved.categories.map((c) => c.category);
+    assert.deepEqual(visibleNames, ["Lights", "Rosaries", "Cross", "Photos", "Keychain", "Others"]);
+
+    // Existing category catalog and category product filtering remain intact
+    const allCats = await api("GET", "/api/categories");
+    assert.equal(allCats.status, 200);
+    assert.ok(Array.isArray(allCats.json.Statues));
+
+    const statueProducts = await api("GET", "/api/products?category=Statues");
+    assert.equal(statueProducts.status, 200);
+    assert.equal(statueProducts.json.length, 1);
   });
 });

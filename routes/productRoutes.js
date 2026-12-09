@@ -168,7 +168,7 @@ router.put("/:id", protect, isAdmin, async (req, res) => {
       else updates[key] = req.body[key].trim();
     }
 
-    const updated = await Product.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true, runValidators: true });
+    const updated = await Product.findByIdAndUpdate(req.params.id, { $set: updates }, { returnDocument: "after", runValidators: true });
     if (!updated) return res.status(404).json({ message: "Product not found" });
     res.json({ message: "Product updated", updated });
   } catch (err) {

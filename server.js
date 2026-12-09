@@ -68,6 +68,7 @@ app.use("/api/cart", require("./routes/cartRoutes"));
 app.use("/api/orders", require("./routes/orderRoutes"));
 app.use("/api/categories", require("./routes/categoryRoutes"));
 app.use("/api/payment", require("./routes/paymentRoutes"));
+app.use("/api/homepage", require("./routes/homepageRoutes"));
 
 // Centralized JSON error handler (never leaks stack traces, DB URIs, or secrets)
 app.use((err, req, res, next) => {

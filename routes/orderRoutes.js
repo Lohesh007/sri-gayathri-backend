@@ -165,7 +165,7 @@ router.post("/place", authenticate, async (req, res) => {
     const order = await Order.findOneAndUpdate(
       { _id: existingOrder._id, status: "PendingPayment", user: req.user._id },
       { $set: { status: "ProcessingPayment", razorpayPaymentId: razorpay_payment_id, deliveryInstructions: finalInstructions } },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!order) {
       const currentOrder = await Order.findById(existingOrder._id);
@@ -380,7 +380,7 @@ router.put("/cancel/:id", authenticate, async (req, res) => {
     const order = await Order.findOneAndUpdate(
       { _id: req.params.id, user: req.user._id, status: { $in: ["Pending", "Processing"] } },
       { $set: { status: "Cancelled" } },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!order) {
       return res.status(409).json({ message: "Order status changed; please refresh and try again" });
@@ -468,7 +468,7 @@ router.put("/status/:id", authenticate, isAdmin, async (req, res) => {
     const order = await Order.findOneAndUpdate(
       { _id: req.params.id, status: oldStatus },
       { $set: { status } },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!order) {
       return res.status(409).json({ message: "Order status changed concurrently; please refresh" });
