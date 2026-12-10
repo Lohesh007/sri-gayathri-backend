@@ -29,6 +29,7 @@ const WebhookEvent = require("../models/WebhookEvent");
 const HomepageSettings = require("../models/HomepageSettings");
 const paymentRouter = require("../routes/paymentRoutes");
 const sendEmail = require("../utils/sendEmail");
+const { isAllowedOrigin } = require("../config/corsOrigins");
 const { calculateShippingCharge, calculateOrderPricing } = require("../utils/shippingCalculator");
 const {
   classifyDeliveryZone,
@@ -1366,6 +1367,120 @@ describe("Checkout, Payment Signature, Webhook & Reconciliation Flow", () => {
       body: { productId: p1._id, quantity: 1 },
     });
     assert.equal(bearerPost.status, 200);
+  });
+
+  test("Netlify Deploy Preview CORS and cookie-CSRF validation allow only official store previews and respect env disable flag", async () => {
+    const prevAllowPreviews = process.env.ALLOW_NETLIFY_DEPLOY_PREVIEWS;
+    const prevStrictCors = process.env.STAGING_STRICT_CORS;
+
+    try {
+      delete process.env.ALLOW_NETLIFY_DEPLOY_PREVIEWS;
+      delete process.env.STAGING_STRICT_CORS;
+
+      const { token: buyerToken } = await seedUser({ email: "preview-csrf@example.com", mobile: "9000000095" });
+      const p1 = seedProduct({ price: 150, mrp: 200, stock: 5 });
+
+      const previewOrigin = "https://deploy-preview-7--sri-gayathri-fancy-religious.netlify.app";
+      const prodOrigins = [
+        "https://www.srigayathrireligious.com",
+        "https://sri-gayathri-fancy-religious.netlify.app",
+      ];
+      const rejectedOrigins = [
+        "https://deploy-preview-7--other-site.netlify.app",
+        "https://other-site.netlify.app",
+        "https://evil.example",
+        "https://deploy-preview-7--sri-gayathri-fancy-religious.netlify.app.evil.example",
+        "http://deploy-preview-7--sri-gayathri-fancy-religious.netlify.app",
+        "https://deploy-preview-abc--sri-gayathri-fancy-religious.netlify.app",
+      ];
+
+      // Shared helper checks
+      assert.equal(isAllowedOrigin(previewOrigin), true);
+      for (const okOrigin of prodOrigins) {
+        assert.equal(isAllowedOrigin(okOrigin), true);
+      }
+      for (const badOrigin of rejectedOrigins) {
+        assert.equal(isAllowedOrigin(badOrigin), false);
+      }
+
+      // Legitimate Netlify Deploy Preview receives CORS headers on GET & preflight OPTIONS
+      const previewProducts = await api("GET", "/api/products", {
+        headers: { Origin: previewOrigin },
+      });
+      assert.equal(previewProducts.status, 200);
+      assert.equal(previewProducts.headers.get("access-control-allow-origin"), previewOrigin);
+      assert.equal(previewProducts.headers.get("access-control-allow-credentials"), "true");
+
+      const previewPreflight = await api("OPTIONS", "/api/users/login", {
+        headers: {
+          Origin: previewOrigin,
+          "Access-Control-Request-Method": "POST",
+          "Access-Control-Request-Headers": "content-type,authorization",
+        },
+      });
+      assert.equal(previewPreflight.headers.get("access-control-allow-origin"), previewOrigin);
+      assert.equal(previewPreflight.headers.get("access-control-allow-credentials"), "true");
+
+      // Existing production origins continue receiving CORS headers
+      for (const okOrigin of prodOrigins) {
+        const prodRes = await api("GET", "/api/products", {
+          headers: { Origin: okOrigin },
+        });
+        assert.equal(prodRes.status, 200);
+        assert.equal(prodRes.headers.get("access-control-allow-origin"), okOrigin);
+        assert.equal(prodRes.headers.get("access-control-allow-credentials"), "true");
+      }
+
+      // Disallowed Netlify sites and evil.example are rejected by CORS
+      for (const badOrigin of rejectedOrigins) {
+        const badCors = await api("OPTIONS", "/api/users/login", {
+          headers: {
+            Origin: badOrigin,
+            "Access-Control-Request-Method": "POST",
+          },
+        });
+        assert.equal(badCors.headers.get("access-control-allow-origin"), null);
+      }
+
+      // Cookie/CSRF protection uses the same origin policy
+      const previewCookiePost = await api("POST", "/api/cart/add", {
+        headers: { Cookie: `token=${buyerToken}`, Origin: previewOrigin },
+        body: { productId: p1._id, quantity: 1 },
+      });
+      assert.equal(previewCookiePost.status, 200);
+
+      for (const badOrigin of [
+        "https://deploy-preview-7--other-site.netlify.app",
+        "https://evil.example",
+      ]) {
+        const blockedCookiePost = await api("POST", "/api/cart/add", {
+          headers: { Cookie: `token=${buyerToken}`, Origin: badOrigin },
+          body: { productId: p1._id, quantity: 1 },
+        });
+        assert.equal(blockedCookiePost.status, 403);
+      }
+
+      // ALLOW_NETLIFY_DEPLOY_PREVIEWS=false disables preview origins while keeping production intact
+      process.env.ALLOW_NETLIFY_DEPLOY_PREVIEWS = "false";
+      assert.equal(isAllowedOrigin(previewOrigin), false);
+      assert.equal(isAllowedOrigin("https://www.srigayathrireligious.com"), true);
+
+      const disabledPreviewCors = await api("GET", "/api/products", {
+        headers: { Origin: previewOrigin },
+      });
+      assert.equal(disabledPreviewCors.headers.get("access-control-allow-origin"), null);
+
+      const disabledPreviewCookiePost = await api("POST", "/api/cart/add", {
+        headers: { Cookie: `token=${buyerToken}`, Origin: previewOrigin },
+        body: { productId: p1._id, quantity: 1 },
+      });
+      assert.equal(disabledPreviewCookiePost.status, 403);
+    } finally {
+      if (prevAllowPreviews === undefined) delete process.env.ALLOW_NETLIFY_DEPLOY_PREVIEWS;
+      else process.env.ALLOW_NETLIFY_DEPLOY_PREVIEWS = prevAllowPreviews;
+      if (prevStrictCors === undefined) delete process.env.STAGING_STRICT_CORS;
+      else process.env.STAGING_STRICT_CORS = prevStrictCors;
+    }
   });
 
   test("fix 4 & 5: verify-email respects ADMIN_EMAILS consistently and GET /reset/:token enforces rate limit", async () => {
