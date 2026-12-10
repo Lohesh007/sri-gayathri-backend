@@ -2,6 +2,8 @@ const mongoose = require("mongoose");
 const categoriesConfig = require("../config/categories");
 
 const HERO_MODES = ["featured", "new_arrivals", "popular"];
+const SECTION_MODES = ["auto", "manual"];
+const MAX_SECTION_PRODUCTS = 12;
 
 const DEFAULT_HERO_LABELS = {
   featured: "Featured Product",
@@ -46,6 +48,12 @@ const getDefaultHomepageSettings = () => ({
   carouselEnabled: true,
   slideCount: 6,
   categories: getDefaultCategoriesConfig(),
+  newArrivalsMode: "auto",
+  newArrivalsProductIds: [],
+  newArrivalsCount: 4,
+  popularMode: "auto",
+  popularProductIds: [],
+  popularCount: 4,
 });
 
 const normalizeCategoryKey = (rawCategory) => {
@@ -140,6 +148,79 @@ const normalizeStoredCategories = (storedCategories) => {
   return normalized
     .sort((a, b) => a.order - b.order)
     .map((item, idx) => ({ ...item, order: idx }));
+};
+
+const validateCuratedProductIds = (rawIds, allProducts = [], sectionLabel = "Section") => {
+  if (rawIds === undefined || rawIds === null) {
+    return { ids: [] };
+  }
+  if (!Array.isArray(rawIds)) {
+    return { error: `${sectionLabel} product selection must be a list` };
+  }
+  if (rawIds.length > MAX_SECTION_PRODUCTS) {
+    return { error: `${sectionLabel} allows at most ${MAX_SECTION_PRODUCTS} selected products` };
+  }
+
+  const seen = new Set();
+  const validated = [];
+
+  for (const rawEntry of rawIds) {
+    const rawId = typeof rawEntry === "object" && rawEntry !== null ? rawEntry._id : rawEntry;
+    const idStr = String(rawId || "").trim();
+    if (!idStr || !mongoose.Types.ObjectId.isValid(idStr)) {
+      return { error: `${sectionLabel} contains an invalid product identifier` };
+    }
+    if (seen.has(idStr)) continue;
+
+    const matched = allProducts.find((p) => String(p._id) === idStr);
+    if (!matched || !isActiveProduct(matched)) {
+      return { error: `${sectionLabel} contains an inactive or unknown product` };
+    }
+
+    seen.add(idStr);
+    validated.push(matched._id);
+  }
+
+  return { ids: validated };
+};
+
+const parseSectionConfig = ({
+  rawMode,
+  rawIds,
+  rawCount,
+  allProducts,
+  sectionLabel,
+  requireManualSelection = true,
+}) => {
+  const mode =
+    rawMode === undefined || rawMode === null
+      ? "auto"
+      : typeof rawMode === "string"
+        ? rawMode.trim()
+        : "";
+  if (!SECTION_MODES.includes(mode)) {
+    return { error: `${sectionLabel} mode must be 'auto' or 'manual'` };
+  }
+
+  const count = rawCount === undefined || rawCount === null ? 4 : Number(rawCount);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SECTION_PRODUCTS) {
+    return { error: `${sectionLabel} item count must be an integer between 1 and ${MAX_SECTION_PRODUCTS}` };
+  }
+
+  const idsResult = validateCuratedProductIds(rawIds, allProducts, sectionLabel);
+  if (idsResult.error) {
+    return { error: idsResult.error };
+  }
+
+  if (mode === "manual" && requireManualSelection && idsResult.ids.length === 0) {
+    return { error: `Please select at least 1 active product for manual ${sectionLabel} mode` };
+  }
+
+  return {
+    mode,
+    count,
+    productIds: idsResult.ids,
+  };
 };
 
 const validateAndNormalizeHomepageInput = (payload, allProducts = []) => {
@@ -238,6 +319,30 @@ const validateAndNormalizeHomepageInput = (payload, allProducts = []) => {
     .sort((a, b) => a.order - b.order)
     .map((item, idx) => ({ ...item, order: idx }));
 
+  const newArrivalsConfig = parseSectionConfig({
+    rawMode: payload.newArrivalsMode,
+    rawIds: payload.newArrivalsProductIds,
+    rawCount: payload.newArrivalsCount,
+    allProducts,
+    sectionLabel: "New Arrivals",
+    requireManualSelection: !payload.allowEmptyManualSelection,
+  });
+  if (newArrivalsConfig.error) {
+    return { error: newArrivalsConfig.error };
+  }
+
+  const popularConfig = parseSectionConfig({
+    rawMode: payload.popularMode,
+    rawIds: payload.popularProductIds,
+    rawCount: payload.popularCount,
+    allProducts,
+    sectionLabel: "Popular Products",
+    requireManualSelection: !payload.allowEmptyManualSelection,
+  });
+  if (popularConfig.error) {
+    return { error: popularConfig.error };
+  }
+
   return {
     value: {
       heroMode,
@@ -246,12 +351,125 @@ const validateAndNormalizeHomepageInput = (payload, allProducts = []) => {
       carouselEnabled,
       slideCount: slideCountNum,
       categories: orderedCategories,
+      newArrivalsMode: newArrivalsConfig.mode,
+      newArrivalsProductIds: newArrivalsConfig.productIds,
+      newArrivalsCount: newArrivalsConfig.count,
+      popularMode: popularConfig.mode,
+      popularProductIds: popularConfig.productIds,
+      popularCount: popularConfig.count,
     },
   };
 };
 
+const rankPopularProducts = (newestActive = [], allOrders = [], limit = 4) => {
+  const eligibleOrders = (Array.isArray(allOrders) ? allOrders : []).filter(isEligibleSalesOrder);
+  const salesByProductId = new Map();
+
+  for (const order of eligibleOrders) {
+    const seenInOrder = new Set();
+    for (const item of order.items) {
+      const pid = item?.productId ? String(item.productId) : "";
+      if (!pid) continue;
+      const qty = Number(item?.quantity || 0);
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+
+      const current = salesByProductId.get(pid) || { unitsSold: 0, orderCount: 0 };
+      current.unitsSold += qty;
+      if (!seenInOrder.has(pid)) {
+        current.orderCount += 1;
+        seenInOrder.add(pid);
+      }
+      salesByProductId.set(pid, current);
+    }
+  }
+
+  const activeById = new Map(newestActive.map((p) => [String(p._id), p]));
+  const soldProducts = [];
+  for (const [pid, stats] of salesByProductId.entries()) {
+    const product = activeById.get(pid);
+    if (product) {
+      soldProducts.push({ product, ...stats });
+    }
+  }
+
+  soldProducts.sort((a, b) => {
+    if (b.unitsSold !== a.unitsSold) return b.unitsSold - a.unitsSold;
+    if (b.orderCount !== a.orderCount) return b.orderCount - a.orderCount;
+    const timeA = a.product.createdAt ? new Date(a.product.createdAt).getTime() : 0;
+    const timeB = b.product.createdAt ? new Date(b.product.createdAt).getTime() : 0;
+    return timeB - timeA;
+  });
+
+  if (soldProducts.length > 0) {
+    const soldIds = new Set(soldProducts.map((s) => String(s.product._id)));
+    const padding = newestActive
+      .filter((p) => !soldIds.has(String(p._id)))
+      .map((p) => ({ product: p, unitsSold: 0, orderCount: 0, isFallback: true }));
+
+    const combined = [...soldProducts, ...padding].slice(0, limit);
+    return {
+      products: combined.map((entry) =>
+        sanitizePublicProduct(entry.product, {
+          salesBacked: !entry.isFallback,
+          ...(entry.isFallback ? {} : { unitsSold: entry.unitsSold }),
+        })
+      ),
+      meta: {
+        mode: "auto",
+        hasReliableSalesData: true,
+        eligibleOrderCount: eligibleOrders.length,
+        salesBackedCount: soldProducts.length,
+        fallbackUsed: soldProducts.length < limit && padding.length > 0,
+        message:
+          soldProducts.length >= limit
+            ? `Ranked from ${eligibleOrders.length} completed non-cancelled orders.`
+            : `Ranked ${soldProducts.length} purchased item(s) from ${eligibleOrders.length} completed order(s); remaining slots use active catalog items.`,
+      },
+    };
+  }
+
+  const ratingSorted = [...newestActive].sort((a, b) => {
+    if (Number(b.numReviews || 0) !== Number(a.numReviews || 0)) {
+      return Number(b.numReviews || 0) - Number(a.numReviews || 0);
+    }
+    if (Number(b.rating || 0) !== Number(a.rating || 0)) {
+      return Number(b.rating || 0) - Number(a.rating || 0);
+    }
+    return 0;
+  });
+
+  return {
+    products: ratingSorted.slice(0, limit).map((p) =>
+      sanitizePublicProduct(p, { salesBacked: false })
+    ),
+    meta: {
+      mode: "auto",
+      hasReliableSalesData: false,
+      eligibleOrderCount: eligibleOrders.length,
+      salesBackedCount: 0,
+      fallbackUsed: true,
+      message:
+        "No eligible non-cancelled order sales data is available yet; safely falling back to active catalog items.",
+    },
+  };
+};
+
+const normalizeStoredIds = (rawList) =>
+  Array.isArray(rawList)
+    ? Array.from(new Set(rawList.map((id) => String(id || "").trim()).filter(Boolean)))
+    : [];
+
+const resolveCuratedProductList = (productIds = [], activeById = new Map()) =>
+  productIds
+    .map((id) => activeById.get(id))
+    .filter(Boolean)
+    .map((product) => sanitizePublicProduct(product, { curated: true }));
+
 const resolveHomepagePayload = (rawSettings, allProducts = [], allOrders = []) => {
   const defaults = getDefaultHomepageSettings();
+  const rawNewArrivalsCount = Number(rawSettings?.newArrivalsCount);
+  const rawPopularCount = Number(rawSettings?.popularCount);
+
   const settings = {
     heroMode: HERO_MODES.includes(rawSettings?.heroMode) ? rawSettings.heroMode : defaults.heroMode,
     featuredProductId: rawSettings?.featuredProductId ? String(rawSettings.featuredProductId) : null,
@@ -266,6 +484,22 @@ const resolveHomepagePayload = (rawSettings, allProducts = [], allOrders = []) =
         ? Number(rawSettings.slideCount)
         : defaults.slideCount,
     categories: normalizeStoredCategories(rawSettings?.categories),
+    newArrivalsMode: SECTION_MODES.includes(rawSettings?.newArrivalsMode)
+      ? rawSettings.newArrivalsMode
+      : defaults.newArrivalsMode,
+    newArrivalsProductIds: normalizeStoredIds(rawSettings?.newArrivalsProductIds),
+    newArrivalsCount:
+      Number.isInteger(rawNewArrivalsCount) && rawNewArrivalsCount >= 1 && rawNewArrivalsCount <= MAX_SECTION_PRODUCTS
+        ? rawNewArrivalsCount
+        : defaults.newArrivalsCount,
+    popularMode: SECTION_MODES.includes(rawSettings?.popularMode)
+      ? rawSettings.popularMode
+      : defaults.popularMode,
+    popularProductIds: normalizeStoredIds(rawSettings?.popularProductIds),
+    popularCount:
+      Number.isInteger(rawPopularCount) && rawPopularCount >= 1 && rawPopularCount <= MAX_SECTION_PRODUCTS
+        ? rawPopularCount
+        : defaults.popularCount,
     updatedAt: rawSettings?.updatedAt || null,
   };
 
@@ -275,6 +509,7 @@ const resolveHomepagePayload = (rawSettings, allProducts = [], allOrders = []) =
     const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
     return timeB - timeA;
   });
+  const activeById = new Map(newestActive.map((p) => [String(p._id), p]));
 
   const maxSlides = settings.carouselEnabled ? settings.slideCount : 1;
   let heroSlides = [];
@@ -287,7 +522,7 @@ const resolveHomepagePayload = (rawSettings, allProducts = [], allOrders = []) =
 
   if (settings.heroMode === "featured") {
     const selected = settings.featuredProductId
-      ? newestActive.find((p) => String(p._id) === settings.featuredProductId)
+      ? activeById.get(settings.featuredProductId) || null
       : null;
 
     if (selected) {
@@ -301,88 +536,59 @@ const resolveHomepagePayload = (rawSettings, allProducts = [], allOrders = []) =
   } else if (settings.heroMode === "new_arrivals") {
     heroSlides = newestActive.slice(0, maxSlides).map((p) => sanitizePublicProduct(p));
   } else if (settings.heroMode === "popular") {
-    const eligibleOrders = (Array.isArray(allOrders) ? allOrders : []).filter(isEligibleSalesOrder);
-    const salesByProductId = new Map();
+    const heroPopular = rankPopularProducts(newestActive, allOrders, maxSlides);
+    heroSlides = heroPopular.products;
+    popularityMeta = heroPopular.meta;
+  }
 
-    for (const order of eligibleOrders) {
-      const seenInOrder = new Set();
-      for (const item of order.items) {
-        const pid = item?.productId ? String(item.productId) : "";
-        if (!pid) continue;
-        const qty = Number(item?.quantity || 0);
-        if (!Number.isFinite(qty) || qty <= 0) continue;
+  let newArrivalsProducts = [];
+  let newArrivalsMeta = {
+    mode: settings.newArrivalsMode,
+    curatedCount: 0,
+    message: "",
+  };
 
-        const current = salesByProductId.get(pid) || { unitsSold: 0, orderCount: 0 };
-        current.unitsSold += qty;
-        if (!seenInOrder.has(pid)) {
-          current.orderCount += 1;
-          seenInOrder.add(pid);
-        }
-        salesByProductId.set(pid, current);
-      }
-    }
+  if (settings.newArrivalsMode === "manual") {
+    newArrivalsProducts = resolveCuratedProductList(settings.newArrivalsProductIds, activeById);
+    newArrivalsMeta = {
+      mode: "manual",
+      curatedCount: newArrivalsProducts.length,
+      message: `Showing ${newArrivalsProducts.length} manually curated item(s) in admin-selected order.`,
+    };
+  } else {
+    newArrivalsProducts = newestActive
+      .slice(0, settings.newArrivalsCount)
+      .map((p) => sanitizePublicProduct(p, { curated: false }));
+    newArrivalsMeta = {
+      mode: "auto",
+      curatedCount: newArrivalsProducts.length,
+      message: `Showing top ${newArrivalsProducts.length} active product(s) sorted automatically by creation date.`,
+    };
+  }
 
-    const activeById = new Map(newestActive.map((p) => [String(p._id), p]));
-    const soldProducts = [];
-    for (const [pid, stats] of salesByProductId.entries()) {
-      const product = activeById.get(pid);
-      if (product) {
-        soldProducts.push({ product, ...stats });
-      }
-    }
+  let popularProducts = [];
+  let popularSectionMeta = {
+    mode: settings.popularMode,
+    hasReliableSalesData: false,
+    eligibleOrderCount: 0,
+    fallbackUsed: false,
+    message: "",
+  };
 
-    soldProducts.sort((a, b) => {
-      if (b.unitsSold !== a.unitsSold) return b.unitsSold - a.unitsSold;
-      if (b.orderCount !== a.orderCount) return b.orderCount - a.orderCount;
-      const timeA = a.product.createdAt ? new Date(a.product.createdAt).getTime() : 0;
-      const timeB = b.product.createdAt ? new Date(b.product.createdAt).getTime() : 0;
-      return timeB - timeA;
-    });
-
-    if (soldProducts.length > 0) {
-      const soldIds = new Set(soldProducts.map((s) => String(s.product._id)));
-      const padding = newestActive
-        .filter((p) => !soldIds.has(String(p._id)))
-        .map((p) => ({ product: p, unitsSold: 0, orderCount: 0, isFallback: true }));
-
-      const combined = [...soldProducts, ...padding].slice(0, maxSlides);
-      heroSlides = combined.map((entry) =>
-        sanitizePublicProduct(entry.product, {
-          salesBacked: !entry.isFallback,
-        })
-      );
-      popularityMeta = {
-        hasReliableSalesData: true,
-        eligibleOrderCount: eligibleOrders.length,
-        salesBackedCount: soldProducts.length,
-        fallbackUsed: soldProducts.length < maxSlides && padding.length > 0,
-        message:
-          soldProducts.length >= maxSlides
-            ? `Ranked from ${eligibleOrders.length} completed non-cancelled orders.`
-            : `Ranked ${soldProducts.length} purchased item(s) from ${eligibleOrders.length} completed order(s); remaining slots use active catalog items.`,
-      };
-    } else {
-      const ratingSorted = [...newestActive].sort((a, b) => {
-        if (Number(b.numReviews || 0) !== Number(a.numReviews || 0)) {
-          return Number(b.numReviews || 0) - Number(a.numReviews || 0);
-        }
-        if (Number(b.rating || 0) !== Number(a.rating || 0)) {
-          return Number(b.rating || 0) - Number(a.rating || 0);
-        }
-        return 0;
-      });
-      heroSlides = ratingSorted.slice(0, maxSlides).map((p) =>
-        sanitizePublicProduct(p, { salesBacked: false })
-      );
-      popularityMeta = {
-        hasReliableSalesData: false,
-        eligibleOrderCount: eligibleOrders.length,
-        salesBackedCount: 0,
-        fallbackUsed: true,
-        message:
-          "No eligible non-cancelled order sales data is available yet; safely falling back to active catalog items.",
-      };
-    }
+  if (settings.popularMode === "manual") {
+    popularProducts = resolveCuratedProductList(settings.popularProductIds, activeById);
+    popularSectionMeta = {
+      mode: "manual",
+      hasReliableSalesData: null,
+      eligibleOrderCount: 0,
+      fallbackUsed: false,
+      curatedCount: popularProducts.length,
+      message: `Showing ${popularProducts.length} manually curated popular item(s) in admin-selected order.`,
+    };
+  } else {
+    const rankedPopular = rankPopularProducts(newestActive, allOrders, settings.popularCount);
+    popularProducts = rankedPopular.products;
+    popularSectionMeta = rankedPopular.meta;
   }
 
   const productImageByCategory = new Map();
@@ -413,6 +619,12 @@ const resolveHomepagePayload = (rawSettings, allProducts = [], allOrders = []) =
     carouselEnabled: settings.carouselEnabled,
     slideCount: settings.slideCount,
     categories: settings.categories,
+    newArrivalsMode: settings.newArrivalsMode,
+    newArrivalsProductIds: settings.newArrivalsProductIds,
+    newArrivalsCount: settings.newArrivalsCount,
+    popularMode: settings.popularMode,
+    popularProductIds: settings.popularProductIds,
+    popularCount: settings.popularCount,
     updatedAt: settings.updatedAt,
   };
 
@@ -426,12 +638,22 @@ const resolveHomepagePayload = (rawSettings, allProducts = [], allOrders = []) =
       heroSlides,
       categories,
       popularityMeta,
+      newArrivalsMode: settings.newArrivalsMode,
+      newArrivalsCount: settings.newArrivalsCount,
+      newArrivalsProducts,
+      newArrivalsMeta,
+      popularMode: settings.popularMode,
+      popularCount: settings.popularCount,
+      popularProducts,
+      popularSectionMeta,
     },
   };
 };
 
 module.exports = {
   HERO_MODES,
+  SECTION_MODES,
+  MAX_SECTION_PRODUCTS,
   DEFAULT_HERO_LABELS,
   ALL_CATEGORY_KEYS,
   DEFAULT_VISIBLE_CATEGORIES,

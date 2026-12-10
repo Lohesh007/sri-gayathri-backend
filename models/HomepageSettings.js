@@ -47,6 +47,46 @@ const homepageSettingsSchema = new mongoose.Schema(
       type: [homepageCategorySchema],
       default: [],
     },
+    newArrivalsMode: {
+      type: String,
+      enum: ["auto", "manual"],
+      default: "auto",
+    },
+    newArrivalsProductIds: {
+      type: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "Product",
+        },
+      ],
+      default: [],
+    },
+    newArrivalsCount: {
+      type: Number,
+      default: 4,
+      min: 1,
+      max: 12,
+    },
+    popularMode: {
+      type: String,
+      enum: ["auto", "manual"],
+      default: "auto",
+    },
+    popularProductIds: {
+      type: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "Product",
+        },
+      ],
+      default: [],
+    },
+    popularCount: {
+      type: Number,
+      default: 4,
+      min: 1,
+      max: 12,
+    },
     updatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
