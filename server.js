@@ -6,7 +6,7 @@ if (process.env.NODE_ENV !== "test") {
   require("dotenv").config();
 }
 const connectDB = require("./config/db");
-const { getAllowedOrigins } = require("./config/corsOrigins");
+const { getAllowedOrigins, isAllowedOrigin } = require("./config/corsOrigins");
 
 const REQUIRED_ENV_VARS = [
   "MONGO_URI",
@@ -37,7 +37,7 @@ app.use(helmet({
 app.use(cookieParser());
 
 app.use(cors({
-  origin: (origin, callback) => callback(null, !origin || getAllowedOrigins().has(origin)),
+  origin: (origin, callback) => callback(null, !origin || isAllowedOrigin(origin)),
   credentials: true,
 }));
 app.use(express.json({
@@ -91,3 +91,4 @@ if (require.main === module) {
 module.exports = app;
 module.exports.validateRequiredEnv = validateRequiredEnv;
 module.exports.getAllowedOrigins = getAllowedOrigins;
+module.exports.isAllowedOrigin = isAllowedOrigin;

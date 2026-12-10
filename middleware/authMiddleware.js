@@ -1,6 +1,6 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-const { getAllowedOrigins } = require("../config/corsOrigins");
+const { isAllowedOrigin } = require("../config/corsOrigins");
 
 const SAFE_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -41,7 +41,7 @@ module.exports = async (req, res, next) => {
     // Cookie-only authentication on state-changing routes requires a verified allowlisted Origin/Referer.
     if (!bearerToken && cookieToken && !SAFE_HTTP_METHODS.has(String(req.method || "").toUpperCase())) {
       const requestOrigin = getRequestOrigin(req);
-      if (!requestOrigin || !getAllowedOrigins().has(requestOrigin)) {
+      if (!requestOrigin || !isAllowedOrigin(requestOrigin)) {
         return res.status(403).json({ message: "Cross-site request blocked" });
       }
     }
