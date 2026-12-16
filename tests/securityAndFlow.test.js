@@ -473,6 +473,7 @@ before(async () => {
     heroLabel: "Featured Product",
     carouselEnabled: true,
     slideCount: 6,
+    heroCards: [],
     categories: [],
     newArrivalsMode: "auto",
     newArrivalsProductIds: [],
@@ -3696,5 +3697,323 @@ describe("Admin-Only Homepage Management & Dynamic Hero/Category Settings", () =
     assert.equal(resetRes.json.settings.popularMode, "auto");
     assert.deepEqual(resetRes.json.settings.popularProductIds, []);
     assert.equal(resetRes.json.resolved.popularProducts[0]._id, pBest._id.toString());
+  });
+
+  test("independently edits, reorders, deletes, previews, and saves multiple heroCards while preserving Popular Items and New Arrivals", async () => {
+    const { token: adminToken } = await seedUser({ email: "admin-herocards@test.com", mobile: "9333300010", isAdmin: true });
+    const { token: buyerToken } = await seedUser({ email: "buyer-herocards@test.com", mobile: "9333300011", isAdmin: false });
+
+    const p1 = await seedProduct({
+      name: "Silver Rosary",
+      category: "Rosaries",
+      subcategory: "silver rosary",
+      price: 450,
+      mrp: 550,
+      stock: 10,
+      image: "https://res.cloudinary.com/demo/image/upload/p1.jpg",
+    });
+    const p2 = await seedProduct({
+      name: "Marble Statue",
+      category: "Statues",
+      subcategory: "marble statue",
+      price: 1200,
+      mrp: 1500,
+      stock: 8,
+      image: "https://res.cloudinary.com/demo/image/upload/p2.jpg",
+    });
+    const p3 = await seedProduct({
+      name: "Wall Cross",
+      category: "Cross",
+      subcategory: "wood cross",
+      price: 650,
+      mrp: 800,
+      stock: 12,
+      image: "https://res.cloudinary.com/demo/image/upload/p3.jpg",
+    });
+    const pInactive = await seedProduct({
+      name: "Hidden Relic",
+      category: "Others",
+      price: 300,
+      stock: 5,
+    });
+    pInactive.isActive = false;
+
+    const categoriesConfig = [
+      { category: "Cross", visible: true, order: 0 },
+      { category: "Rosaries", visible: true, order: 1 },
+      { category: "Statues", visible: false, order: 2 },
+      { category: "Photos", visible: true, order: 3 },
+      { category: "Key Chains", visible: true, order: 4 },
+      { category: "Others", visible: false, order: 5 },
+    ];
+
+    // Seed pre-existing Popular Items, New Arrivals, and Category settings that MUST NOT change
+    const initialSetup = await api("PUT", "/api/homepage/admin", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        featuredProductId: p1._id.toString(),
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 3,
+        heroCards: [
+          {
+            cardId: "hero-card-1",
+            productId: p1._id.toString(),
+            label: "Featured #1",
+            title: "Original First Card",
+            description: "First card description",
+            image: "https://res.cloudinary.com/demo/image/upload/c1.jpg",
+          },
+          {
+            cardId: "hero-card-2",
+            productId: p2._id.toString(),
+            label: "Featured #2",
+            title: "Original Second Card",
+            description: "Second card description",
+            image: "https://res.cloudinary.com/demo/image/upload/c2.jpg",
+          },
+          {
+            cardId: "hero-card-3",
+            productId: p3._id.toString(),
+            label: "Featured #3",
+            title: "Original Third Card",
+            description: "Third card description",
+            image: "https://res.cloudinary.com/demo/image/upload/c3.jpg",
+          },
+        ],
+        categories: categoriesConfig,
+        newArrivalsMode: "manual",
+        newArrivalsCount: 2,
+        newArrivalsProductIds: [p3._id.toString(), p1._id.toString()],
+        popularMode: "manual",
+        popularCount: 2,
+        popularProductIds: [p2._id.toString(), p1._id.toString()],
+      },
+    });
+    assert.equal(initialSetup.status, 200);
+    assert.equal(initialSetup.json.resolved.heroSlides.length, 3);
+
+    // Security checks on hero-only endpoints
+    const nonAdminPreview = await api("POST", "/api/homepage/admin/hero/preview", {
+      token: buyerToken,
+      body: { heroMode: "featured", heroLabel: "Hack", carouselEnabled: true, slideCount: 1, heroCards: [] },
+    });
+    assert.equal(nonAdminPreview.status, 403);
+
+    const nonAdminSave = await api("PUT", "/api/homepage/admin/hero", {
+      token: buyerToken,
+      body: { heroMode: "featured", heroLabel: "Hack", carouselEnabled: true, slideCount: 1, heroCards: [] },
+    });
+    assert.equal(nonAdminSave.status, 403);
+
+    const badImgHero = await api("PUT", "/api/homepage/admin/hero", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 2,
+        heroCards: [
+          { cardId: "hero-card-1", productId: p1._id.toString(), image: "javascript:alert(1)" },
+        ],
+      },
+    });
+    assert.equal(badImgHero.status, 400);
+
+    const inactiveProdHero = await api("PUT", "/api/homepage/admin/hero", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 1,
+        heroCards: [
+          { cardId: "hero-card-1", productId: pInactive._id.toString() },
+        ],
+      },
+    });
+    assert.equal(inactiveProdHero.status, 400);
+
+    // Preview edit on ONLY card #2 without altering saved DB or New Arrivals / Popular Items
+    const previewSecondEdit = await api("POST", "/api/homepage/admin/hero/preview", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 3,
+        heroCards: [
+          {
+            cardId: "hero-card-1",
+            productId: p1._id.toString(),
+            label: "Featured #1",
+            title: "Original First Card",
+            description: "First card description",
+            image: "https://res.cloudinary.com/demo/image/upload/c1.jpg",
+          },
+          {
+            cardId: "hero-card-2",
+            productId: p2._id.toString(),
+            label: "Preview Badge #2",
+            title: "Preview Edited Second Card",
+            description: "Preview only desc 2",
+            image: "https://res.cloudinary.com/demo/image/upload/c2-preview.jpg",
+          },
+          {
+            cardId: "hero-card-3",
+            productId: p3._id.toString(),
+            label: "Featured #3",
+            title: "Original Third Card",
+            description: "Third card description",
+            image: "https://res.cloudinary.com/demo/image/upload/c3.jpg",
+          },
+        ],
+      },
+    });
+    assert.equal(previewSecondEdit.status, 200);
+    assert.equal(previewSecondEdit.json.resolved.heroSlides[1].name, "Preview Edited Second Card");
+    assert.equal(previewSecondEdit.json.settings.newArrivalsMode, "manual");
+    assert.deepEqual(previewSecondEdit.json.settings.newArrivalsProductIds, [p3._id.toString(), p1._id.toString()]);
+    assert.equal(previewSecondEdit.json.settings.popularMode, "manual");
+    assert.deepEqual(previewSecondEdit.json.settings.popularProductIds, [p2._id.toString(), p1._id.toString()]);
+
+    // Confirm public DB was NOT modified by preview
+    const publicBeforeSave = await api("GET", "/api/homepage");
+    assert.equal(publicBeforeSave.json.resolved.heroSlides[1].name, "Original Second Card");
+
+    // Edit Card #2 and Card #3 independently, reorder [card-3, card-1, card-2], save via PUT /api/homepage/admin/hero
+    const saveHeroRes = await api("PUT", "/api/homepage/admin/hero", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 3,
+        heroCards: [
+          {
+            cardId: "hero-card-3",
+            productId: p3._id.toString(),
+            label: "Special Cross",
+            title: "Updated Third Card",
+            description: "Hand-carved olive wood cross",
+            image: "https://res.cloudinary.com/demo/image/upload/c3-updated.jpg",
+          },
+          {
+            cardId: "hero-card-1",
+            productId: p1._id.toString(),
+            label: "Featured #1",
+            title: "Original First Card",
+            description: "First card description",
+            image: "https://res.cloudinary.com/demo/image/upload/c1.jpg",
+          },
+          {
+            cardId: "hero-card-2",
+            productId: p2._id.toString(),
+            label: "Altar Special",
+            title: "Updated Second Card",
+            description: "Pure white marble finish",
+            image: "https://res.cloudinary.com/demo/image/upload/c2-updated.jpg",
+          },
+        ],
+      },
+    });
+    assert.equal(saveHeroRes.status, 200);
+    assert.deepEqual(
+      saveHeroRes.json.resolved.heroSlides.map((s) => ({
+        cardId: s.cardId,
+        name: s.name,
+        heroLabel: s.heroLabel,
+        description: s.description,
+        image: s.image,
+      })),
+      [
+        {
+          cardId: "hero-card-3",
+          name: "Updated Third Card",
+          heroLabel: "Special Cross",
+          description: "Hand-carved olive wood cross",
+          image: "https://res.cloudinary.com/demo/image/upload/c3-updated.jpg",
+        },
+        {
+          cardId: "hero-card-1",
+          name: "Original First Card",
+          heroLabel: "Featured #1",
+          description: "First card description",
+          image: "https://res.cloudinary.com/demo/image/upload/c1.jpg",
+        },
+        {
+          cardId: "hero-card-2",
+          name: "Updated Second Card",
+          heroLabel: "Altar Special",
+          description: "Pure white marble finish",
+          image: "https://res.cloudinary.com/demo/image/upload/c2-updated.jpg",
+        },
+      ]
+    );
+
+    // Delete middle card (hero-card-1) and save again
+    const deleteHeroRes = await api("PUT", "/api/homepage/admin/hero", {
+      token: adminToken,
+      body: {
+        heroMode: "featured",
+        heroLabel: "Featured Product",
+        carouselEnabled: true,
+        slideCount: 2,
+        heroCards: [
+          {
+            cardId: "hero-card-3",
+            productId: p3._id.toString(),
+            label: "Special Cross",
+            title: "Updated Third Card",
+            description: "Hand-carved olive wood cross",
+            image: "https://res.cloudinary.com/demo/image/upload/c3-updated.jpg",
+          },
+          {
+            cardId: "hero-card-2",
+            productId: p2._id.toString(),
+            label: "Altar Special",
+            title: "Updated Second Card",
+            description: "Pure white marble finish",
+            image: "https://res.cloudinary.com/demo/image/upload/c2-updated.jpg",
+          },
+        ],
+      },
+    });
+    assert.equal(deleteHeroRes.status, 200);
+
+    // Simulate admin refresh + public homepage read: verify heroCards AND untouched New Arrivals / Popular Items / categories
+    const adminAfter = await api("GET", "/api/homepage/admin", { token: adminToken });
+    assert.equal(adminAfter.status, 200);
+    assert.equal(adminAfter.json.settings.heroCards.length, 2);
+    assert.equal(adminAfter.json.settings.heroCards[0].title, "Updated Third Card");
+    assert.equal(adminAfter.json.settings.heroCards[1].title, "Updated Second Card");
+
+    assert.equal(adminAfter.json.settings.newArrivalsMode, "manual");
+    assert.equal(adminAfter.json.settings.newArrivalsCount, 2);
+    assert.deepEqual(adminAfter.json.settings.newArrivalsProductIds, [p3._id.toString(), p1._id.toString()]);
+    assert.equal(adminAfter.json.settings.popularMode, "manual");
+    assert.equal(adminAfter.json.settings.popularCount, 2);
+    assert.deepEqual(adminAfter.json.settings.popularProductIds, [p2._id.toString(), p1._id.toString()]);
+    assert.deepEqual(
+      adminAfter.json.settings.categories,
+      initialSetup.json.settings.categories
+    );
+
+    const publicAfter = await api("GET", "/api/homepage");
+    assert.equal(publicAfter.status, 200);
+    assert.equal(publicAfter.json.resolved.heroSlides.length, 2);
+    assert.equal(publicAfter.json.resolved.heroSlides[0].name, "Updated Third Card");
+    assert.equal(publicAfter.json.resolved.heroSlides[0].heroLabel, "Special Cross");
+    assert.equal(publicAfter.json.resolved.heroSlides[1].name, "Updated Second Card");
+    assert.equal(publicAfter.json.resolved.heroSlides[1].heroLabel, "Altar Special");
+    assert.deepEqual(
+      publicAfter.json.resolved.newArrivalsProducts.map((p) => p._id),
+      [p3._id.toString(), p1._id.toString()]
+    );
+    assert.deepEqual(
+      publicAfter.json.resolved.popularProducts.map((p) => p._id),
+      [p2._id.toString(), p1._id.toString()]
+    );
   });
 });

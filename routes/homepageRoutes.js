@@ -11,6 +11,7 @@ const {
   ALL_CATEGORY_KEYS,
   getDefaultHomepageSettings,
   isActiveProduct,
+  validateHeroSectionInput,
   validateAndNormalizeHomepageInput,
   resolveHomepagePayload,
 } = require("../utils/homepageResolver");
@@ -51,9 +52,11 @@ router.get("/admin", protect, isAdmin, async (_req, res) => {
       .map((p) => ({
         _id: String(p._id),
         name: p.name,
+        description: p.description || "",
         category: p.category,
         subcategory: p.subcategory || "",
         image: p.image,
+        images: Array.isArray(p.images) ? p.images : [],
         mrp: Number(p.mrp || 0),
         price: Number(p.price || 0),
         stock: Number(p.stock || 0),
@@ -75,11 +78,106 @@ router.get("/admin", protect, isAdmin, async (_req, res) => {
   }
 });
 
+// Admin endpoint: preview proposed hero carousel changes without touching other sections
+router.post("/admin/hero/preview", protect, isAdmin, async (req, res) => {
+  try {
+    const [saved, products] = await Promise.all([
+      HomepageSettings.findOne({ key: "default" }),
+      Product.find({}).sort({ createdAt: -1 }),
+    ]);
+
+    const { error, value } = validateHeroSectionInput(req.body, products);
+    if (error) {
+      return res.status(400).json({ message: error });
+    }
+
+    const base = saved
+      ? typeof saved.toObject === "function"
+        ? saved.toObject()
+        : { ...saved }
+      : getDefaultHomepageSettings();
+
+    const mergedPreview = {
+      ...base,
+      heroMode: value.heroMode,
+      featuredProductId: value.featuredProductId,
+      heroLabel: value.heroLabel,
+      carouselEnabled: value.carouselEnabled,
+      slideCount: value.slideCount,
+      heroCards: value.heroCards,
+    };
+
+    const needsOrders = value.heroMode === "popular" || mergedPreview.popularMode === "auto";
+    const orders = needsOrders ? await Order.find({}) : [];
+    const { settings, resolved } = resolveHomepagePayload(mergedPreview, products, orders);
+    return res.json({ settings, resolved });
+  } catch (err) {
+    console.error("Failed to preview hero carousel settings:", err);
+    return res.status(500).json({ message: "Failed to generate hero carousel preview" });
+  }
+});
+
+// Admin endpoint: save and publish ONLY hero carousel settings without overwriting Popular Items or New Arrivals
+router.put("/admin/hero", protect, isAdmin, async (req, res) => {
+  try {
+    const [existing, products] = await Promise.all([
+      HomepageSettings.findOne({ key: "default" }),
+      Product.find({}).sort({ createdAt: -1 }),
+    ]);
+
+    const { error, value } = validateHeroSectionInput(req.body, products);
+    if (error) {
+      return res.status(400).json({ message: error });
+    }
+
+    const heroUpdate = {
+      key: "default",
+      heroMode: value.heroMode,
+      featuredProductId: value.featuredProductId,
+      heroLabel: value.heroLabel,
+      carouselEnabled: value.carouselEnabled,
+      slideCount: value.slideCount,
+      heroCards: value.heroCards,
+      updatedBy: req.user._id,
+    };
+
+    const setPayload = existing
+      ? heroUpdate
+      : {
+          ...getDefaultHomepageSettings(),
+          ...heroUpdate,
+        };
+
+    const updatedDoc = await HomepageSettings.findOneAndUpdate(
+      { key: "default" },
+      { $set: setPayload },
+      { upsert: true, returnDocument: "after", runValidators: true }
+    );
+
+    const needsOrders =
+      value.heroMode === "popular" || updatedDoc?.popularMode === "auto";
+    const orders = needsOrders ? await Order.find({}) : [];
+    const { settings, resolved } = resolveHomepagePayload(updatedDoc, products, orders);
+
+    return res.json({
+      message: "Hero carousel settings saved and published.",
+      settings,
+      resolved,
+    });
+  } catch (err) {
+    console.error("Failed to save hero carousel settings:", err);
+    return res.status(500).json({ message: "Failed to save hero carousel settings" });
+  }
+});
+
 // Admin endpoint: preview proposed settings without persisting
 router.post("/admin/preview", protect, isAdmin, async (req, res) => {
   try {
-    const products = await Product.find({}).sort({ createdAt: -1 });
-    const { error, value } = validateAndNormalizeHomepageInput(req.body, products);
+    const [saved, products] = await Promise.all([
+      HomepageSettings.findOne({ key: "default" }),
+      Product.find({}).sort({ createdAt: -1 }),
+    ]);
+    const { error, value } = validateAndNormalizeHomepageInput(req.body, products, saved);
     if (error) {
       return res.status(400).json({ message: error });
     }
@@ -97,8 +195,11 @@ router.post("/admin/preview", protect, isAdmin, async (req, res) => {
 // Admin endpoint: validate, save, and publish homepage settings to database
 router.put("/admin", protect, isAdmin, async (req, res) => {
   try {
-    const products = await Product.find({}).sort({ createdAt: -1 });
-    const { error, value } = validateAndNormalizeHomepageInput(req.body, products);
+    const [saved, products] = await Promise.all([
+      HomepageSettings.findOne({ key: "default" }),
+      Product.find({}).sort({ createdAt: -1 }),
+    ]);
+    const { error, value } = validateAndNormalizeHomepageInput(req.body, products, saved);
     if (error) {
       return res.status(400).json({ message: error });
     }
@@ -113,6 +214,7 @@ router.put("/admin", protect, isAdmin, async (req, res) => {
           heroLabel: value.heroLabel,
           carouselEnabled: value.carouselEnabled,
           slideCount: value.slideCount,
+          heroCards: value.heroCards,
           categories: value.categories,
           newArrivalsMode: value.newArrivalsMode,
           newArrivalsProductIds: value.newArrivalsProductIds,

@@ -9,6 +9,23 @@ const homepageCategorySchema = new mongoose.Schema(
   { _id: false }
 );
 
+const heroCardSchema = new mongoose.Schema(
+  {
+    cardId: { type: String, required: true, trim: true, maxlength: 64 },
+    productId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Product",
+      required: true,
+    },
+    label: { type: String, default: "", trim: true, maxlength: 60 },
+    title: { type: String, default: "", trim: true, maxlength: 140 },
+    description: { type: String, default: "", trim: true, maxlength: 400 },
+    image: { type: String, default: "", trim: true, maxlength: 2048 },
+    order: { type: Number, required: true, min: 0 },
+  },
+  { _id: false }
+);
+
 const homepageSettingsSchema = new mongoose.Schema(
   {
     key: {
@@ -26,6 +43,10 @@ const homepageSettingsSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "Product",
       default: null,
+    },
+    heroCards: {
+      type: [heroCardSchema],
+      default: [],
     },
     heroLabel: {
       type: String,
