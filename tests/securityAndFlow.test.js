@@ -221,6 +221,18 @@ function wrapDoc(raw, storeName) {
     const targetArr = stores[storeName];
     const idx = targetArr.findIndex((x) => x._id.toString() === doc._id.toString());
     const plain = { ...doc };
+    if (storeName === "products") {
+      plain.reviews = (doc.reviews || []).map((rev) => ({
+        _id: rev._id || newOid(),
+        name: rev.name,
+        rating: rev.rating,
+        comment: rev.comment,
+        user: rev.user,
+        createdAt: rev.createdAt || new Date(),
+        updatedAt: rev.updatedAt || new Date(),
+      }));
+      doc.reviews = clone(plain.reviews);
+    }
     if (storeName === "carts") {
       plain.items = (doc.items || []).map((it) => ({
         _id: it._id || newOid(),
@@ -3696,5 +3708,167 @@ describe("Admin-Only Homepage Management & Dynamic Hero/Category Settings", () =
     assert.equal(resetRes.json.settings.popularMode, "auto");
     assert.deepEqual(resetRes.json.settings.popularProductIds, []);
     assert.equal(resetRes.json.resolved.popularProducts[0]._id, pBest._id.toString());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Customer Review Edit, Delete, Ownership & Rating Recalculation
+// ---------------------------------------------------------------------------
+describe("Customer Review Edit, Delete & Ownership Enforcement", () => {
+  test("customer can edit and delete own review with rating/count recalculation and strict ownership checks", async () => {
+    const { user: custA, token: tokenA } = await seedUser({
+      username: "Customer A",
+      email: "custa-rev@test.com",
+      mobile: "9444400001",
+    });
+    const { user: custB, token: tokenB } = await seedUser({
+      username: "Customer B",
+      email: "custb-rev@test.com",
+      mobile: "9444400002",
+    });
+    const { token: adminToken } = await seedUser({
+      username: "Store Admin",
+      email: "admin-rev@test.com",
+      mobile: "9444400003",
+      isAdmin: true,
+    });
+
+    const prod = await seedProduct({
+      name: "Sanctuary Brass Cross",
+      category: "Cross",
+      subcategory: "brass cross",
+      price: 550,
+      mrp: 700,
+      stock: 15,
+    });
+
+    // Customer A and Customer B both submit reviews (5 stars + 3 stars => avg 4.0)
+    const addA = await api("POST", `/api/products/${prod._id}/reviews`, {
+      token: tokenA,
+      body: { rating: 5, comment: "Beautiful finish and weight." },
+    });
+    assert.equal(addA.status, 201);
+    assert.equal(addA.json.product.reviews.length, 1);
+    assert.equal(addA.json.product.numReviews, 1);
+    assert.equal(addA.json.product.rating, 5);
+
+    const revA = addA.json.product.reviews[0];
+    const origCreatedAt = revA.createdAt;
+    assert.ok(revA._id);
+    assert.ok(origCreatedAt);
+
+    const addB = await api("POST", `/api/products/${prod._id}/reviews`, {
+      token: tokenB,
+      body: { rating: 3, comment: "Decent size." },
+    });
+    assert.equal(addB.status, 201);
+    assert.equal(addB.json.product.numReviews, 2);
+    assert.equal(addB.json.product.rating, 4);
+    const revB = addB.json.product.reviews.find((r) => String(r.user) === String(custB._id));
+    assert.ok(revB?._id);
+
+    // Unauthenticated users cannot edit or delete reviews
+    const unauthEdit = await api("PUT", `/api/products/${prod._id}/reviews/${revA._id}`, {
+      body: { rating: 1, comment: "Tampered" },
+    });
+    assert.equal(unauthEdit.status, 401);
+
+    const unauthDelete = await api("DELETE", `/api/products/${prod._id}/reviews/${revA._id}`);
+    assert.equal(unauthDelete.status, 401);
+
+    // Customer B cannot edit Customer A's review even if spoofing user/customerId in body
+    const spoofedEdit = await api("PUT", `/api/products/${prod._id}/reviews/${revA._id}`, {
+      token: tokenB,
+      body: {
+        rating: 1,
+        comment: "Hacked by B",
+        user: custA._id.toString(),
+        customerId: custA._id.toString(),
+      },
+    });
+    assert.equal(spoofedEdit.status, 403);
+
+    // Admin also cannot bypass customer ownership on this customer-review route
+    const adminEdit = await api("PUT", `/api/products/${prod._id}/reviews/${revA._id}`, {
+      token: adminToken,
+      body: { rating: 2, comment: "Admin attempt" },
+    });
+    assert.equal(adminEdit.status, 403);
+
+    // Customer B cannot delete Customer A's review
+    const crossDelete = await api("DELETE", `/api/products/${prod._id}/reviews/${revA._id}`, {
+      token: tokenB,
+      body: { user: custA._id.toString() },
+    });
+    assert.equal(crossDelete.status, 403);
+
+    // Missing or invalid review/product IDs return 404 / 400 cleanly
+    const badReviewId = await api("PUT", `/api/products/${prod._id}/reviews/not-an-id`, {
+      token: tokenA,
+      body: { rating: 4, comment: "Updated comment" },
+    });
+    assert.equal(badReviewId.status, 400);
+
+    const missingReview = await api("DELETE", `/api/products/${prod._id}/reviews/${newOid()}`, {
+      token: tokenA,
+    });
+    assert.equal(missingReview.status, 404);
+
+    // Invalid rating or empty comment rejected on edit
+    const badInputEdit = await api("PUT", `/api/products/${prod._id}/reviews/${revA._id}`, {
+      token: tokenA,
+      body: { rating: 6, comment: "   " },
+    });
+    assert.equal(badInputEdit.status, 400);
+
+    // Slight delay so updatedAt differs cleanly from origCreatedAt
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Customer A edits own review (5 -> 1 star; avg drops from (5+3)/2=4 to (1+3)/2=2)
+    const editA = await api("PUT", `/api/products/${prod._id}/reviews/${revA._id}`, {
+      token: tokenA,
+      body: { rating: 1, comment: "Updated after using it for a week." },
+    });
+    assert.equal(editA.status, 200);
+    assert.equal(editA.json.product.reviews.length, 2, "Must not duplicate reviews on edit");
+    assert.equal(editA.json.product.numReviews, 2);
+    assert.equal(editA.json.product.rating, 2);
+    const updatedA = editA.json.product.reviews.find((r) => String(r._id) === String(revA._id));
+    assert.equal(updatedA.comment, "Updated after using it for a week.");
+    assert.equal(updatedA.rating, 1);
+    assert.equal(new Date(updatedA.createdAt).toISOString(), new Date(origCreatedAt).toISOString());
+    assert.ok(new Date(updatedA.updatedAt).getTime() > new Date(origCreatedAt).getTime());
+
+    // Customer A deletes own review -> remaining review is Customer B (rating 3, count 1)
+    const deleteA = await api("DELETE", `/api/products/${prod._id}/reviews/${revA._id}`, {
+      token: tokenA,
+    });
+    assert.equal(deleteA.status, 200);
+    assert.equal(deleteA.json.product.reviews.length, 1);
+    assert.equal(deleteA.json.product.numReviews, 1);
+    assert.equal(deleteA.json.product.rating, 3);
+
+    // Customer B deletes final review -> count 0, rating 0, persisted cleanly on GET /api/products/:id & /api/homepage
+    const deleteB = await api("DELETE", `/api/products/${prod._id}/reviews/${revB._id}`, {
+      token: tokenB,
+    });
+    assert.equal(deleteB.status, 200);
+    assert.equal(deleteB.json.product.reviews.length, 0);
+    assert.equal(deleteB.json.product.numReviews, 0);
+    assert.equal(deleteB.json.product.rating, 0);
+
+    const fetchAfter = await api("GET", `/api/products/${prod._id}`);
+    assert.equal(fetchAfter.status, 200);
+    assert.equal(fetchAfter.json.numReviews, 0);
+    assert.equal(fetchAfter.json.rating, 0);
+    assert.equal(fetchAfter.json.reviews.length, 0);
+
+    const homepageAfter = await api("GET", "/api/homepage");
+    assert.equal(homepageAfter.status, 200);
+    const hpProd = homepageAfter.json.resolved.newArrivalsProducts.find(
+      (x) => x._id === prod._id.toString()
+    );
+    assert.equal(hpProd.numReviews, 0);
+    assert.equal(hpProd.rating, 0);
   });
 });

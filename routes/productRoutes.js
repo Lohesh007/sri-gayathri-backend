@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const crypto = require("crypto");
+const mongoose = require("mongoose");
 const Product = require("../models/Product");
 const protect = require("../middleware/authMiddleware");
 const isAdmin = require("../middleware/isAdmin");
@@ -187,24 +188,154 @@ router.get("/:id", async (req, res) => {
   }
 });
 
+const validateReviewInput = (rating, comment) => {
+  const numRating = Number(rating);
+  if (
+    !Number.isInteger(numRating) ||
+    numRating < 1 ||
+    numRating > 5 ||
+    typeof comment !== "string" ||
+    !comment.trim() ||
+    comment.trim().length > 1000
+  ) {
+    return { error: "Rating must be 1–5 and comment must be 1–1000 characters" };
+  }
+  return { rating: numRating, comment: comment.trim() };
+};
+
+const recalculateProductRating = (product) => {
+  const reviews = Array.isArray(product.reviews) ? product.reviews : [];
+  product.numReviews = reviews.length;
+  product.rating =
+    reviews.length > 0
+      ? Number(
+          (
+            reviews.reduce((acc, item) => acc + (Number(item.rating) || 0), 0) /
+            reviews.length
+          ).toFixed(2)
+        )
+      : 0;
+};
+
 // Submit product review (protected)
 router.post("/:id/reviews", protect, async (req, res) => {
   try {
-    const { rating, comment } = req.body;
-    if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5 || typeof comment !== "string" || !comment.trim() || comment.trim().length > 1000) {
-      return res.status(400).json({ message: "Rating must be 1–5 and comment must be 1–1000 characters" });
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) {
+      return res.status(400).json({ message: "Invalid product ID" });
+    }
+    const { error, rating, comment } = validateReviewInput(req.body?.rating, req.body?.comment);
+    if (error) {
+      return res.status(400).json({ message: error });
     }
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ message: "Product not found" });
-    const alreadyReviewed = product.reviews.find((r) => r.user.toString() === req.user._id.toString());
+    const alreadyReviewed = product.reviews.find((r) => String(r.user) === String(req.user._id));
     if (alreadyReviewed) return res.status(400).json({ message: "Product already reviewed" });
-    product.reviews.push({ name: req.user.username, rating: Number(rating), comment: comment.trim(), user: req.user._id });
-    product.numReviews = product.reviews.length;
-    product.rating = product.reviews.reduce((acc, item) => item.rating + acc, 0) / product.reviews.length;
+
+    product.reviews.push({
+      name: req.user.username,
+      rating,
+      comment,
+      user: req.user._id,
+    });
+    recalculateProductRating(product);
     await product.save();
     res.status(201).json({ message: "Review added", product });
   } catch (err) {
     res.status(500).json({ message: "Failed to submit review" });
+  }
+});
+
+// Edit own product review (protected, strict owner check via JWT req.user._id)
+router.put("/:id/reviews/:reviewId", protect, async (req, res) => {
+  try {
+    const { id, reviewId } = req.params;
+    if (
+      !mongoose.Types.ObjectId.isValid(String(id)) ||
+      !mongoose.Types.ObjectId.isValid(String(reviewId))
+    ) {
+      return res.status(400).json({ message: "Invalid product or review ID" });
+    }
+
+    const { error, rating, comment } = validateReviewInput(req.body?.rating, req.body?.comment);
+    if (error) {
+      return res.status(400).json({ message: error });
+    }
+
+    const product = await Product.findById(id);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    const review = (product.reviews || []).find((r) => String(r._id) === String(reviewId));
+    if (!review) {
+      return res.status(404).json({ message: "Review not found" });
+    }
+
+    if (!review.user || String(review.user) !== String(req.user._id)) {
+      return res.status(403).json({ message: "You are not authorized to edit this review" });
+    }
+
+    review.rating = rating;
+    review.comment = comment;
+    if (req.user.username) {
+      review.name = req.user.username;
+    }
+    review.updatedAt = new Date();
+
+    recalculateProductRating(product);
+    await product.save();
+
+    return res.json({
+      message: "Review updated successfully",
+      product,
+      review,
+    });
+  } catch (err) {
+    console.error("Update review error:", err);
+    return res.status(500).json({ message: "Failed to update review" });
+  }
+});
+
+// Delete own product review (protected, strict owner check via JWT req.user._id)
+router.delete("/:id/reviews/:reviewId", protect, async (req, res) => {
+  try {
+    const { id, reviewId } = req.params;
+    if (
+      !mongoose.Types.ObjectId.isValid(String(id)) ||
+      !mongoose.Types.ObjectId.isValid(String(reviewId))
+    ) {
+      return res.status(400).json({ message: "Invalid product or review ID" });
+    }
+
+    const product = await Product.findById(id);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    const reviews = product.reviews || [];
+    const reviewIndex = reviews.findIndex((r) => String(r._id) === String(reviewId));
+    if (reviewIndex === -1) {
+      return res.status(404).json({ message: "Review not found" });
+    }
+
+    const targetReview = reviews[reviewIndex];
+    if (!targetReview.user || String(targetReview.user) !== String(req.user._id)) {
+      return res.status(403).json({ message: "You are not authorized to delete this review" });
+    }
+
+    reviews.splice(reviewIndex, 1);
+    recalculateProductRating(product);
+    await product.save();
+
+    return res.json({
+      message: "Review deleted successfully",
+      product,
+      deletedReviewId: String(reviewId),
+    });
+  } catch (err) {
+    console.error("Delete review error:", err);
+    return res.status(500).json({ message: "Failed to delete review" });
   }
 });
 
